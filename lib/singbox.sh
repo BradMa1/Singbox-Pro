@@ -434,8 +434,28 @@ _sb_show_failure_hint() {
     fi
 }
 
+# --- 检测配置里 inbounds 是否为空（尚未配置任何节点入站）---
+# 空配置虽能通过 sing-box check（语法合法），但启动后会因无入站而正常退出，
+# 被下面的「端口监听」判定误报为「崩溃循环」。这里先识别该半成品状态。
+_sb_inbounds_empty() {
+    [ -f "$CONFIG_FILE" ] || return 1
+    command -v jq >/dev/null 2>&1 || return 1
+    local n
+    n="$(jq '.inbounds | length' "$CONFIG_FILE" 2>/dev/null || echo "")"
+    [ -n "$n" ] && [ "$n" = "0" ]
+}
+
 # --- 重启服务并验证 ---
 _sb_restart_and_verify() {
+    # 半成品防御：配置里没有任何入站（还没配节点）时，sing-box 启动后会因
+    # 无事可做而正常退出，之前会被误报成「崩溃循环」。这里直接友好提示。
+    if _sb_inbounds_empty; then
+        _warn "当前配置 inbounds 为空 —— 尚未配置任何节点入站，sing-box 无端口可监听。"
+        _warn "请先通过 'sb' 菜单添加节点协议（VLESS Reality / AnyTLS / TUIC / Hysteria2 / Trojan 等），再重启。"
+        _warn "若本机无需 sing-box，可执行 'systemctl disable --now sing-box' 停用。"
+        return 1
+    fi
+
     _sb_fix_legacy_dns "$CONFIG_FILE"
     _sb_localize_rule_sets "$CONFIG_FILE"
 
