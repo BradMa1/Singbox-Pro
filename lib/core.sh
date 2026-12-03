@@ -7,7 +7,7 @@
 #   所有模块 *_MOD_VERSION / SCRIPT_VERSION 都引用它。
 #   运行时优先从 git 仓库自动派生精确版本 (vX.Y.Z / vX.Y.Z-N-ghash / vX.Y.Z-dirty)，
 #   非 git 安装 (curl 逐文件部署，无 .git) 时回退到下方字面量常量。
-export PROJECT_VERSION_FALLBACK="2.2.17"
+export PROJECT_VERSION_FALLBACK="2.2.18"
 
 # 从 git 推导精确版本号；不在 git 仓库中则返回 fallback
 _get_project_version() {
@@ -122,6 +122,29 @@ if ! declare -f _get_arch >/dev/null 2>&1; then
             armv7l)        echo "armv7" ;;
             *)             echo "amd64" ;;
         esac
+    }
+fi
+
+# --- musl libc 检测 (SSOT，install.sh/singbox.sh 下载核心时判断用 musl 还是 glibc 包) ---
+# 只认 Alpine 文件太窄（其他 musl 发行版如 Void/VyOS/某些容器会漏判）；
+# 最可靠的是直接看动态加载器：musl 系统有 /lib/ld-musl-*.so.1，glibc 是 /lib64/ld-linux-*.so.2。
+# 返回 0 = musl，1 = glibc/未知。
+if ! declare -f _is_musl >/dev/null 2>&1; then
+    _is_musl() {
+        # 1) 动态加载器：musl 特征最硬
+        if compgen -G '/lib/ld-musl-*.so.1' >/dev/null 2>&1 || \
+           compgen -G '/usr/lib/ld-musl-*.so.1' >/dev/null 2>&1; then
+            return 0
+        fi
+        # 2) ldd --version 第一行：musl 打印 "musl libc ..."，glibc 打印 "ldd (GNU libc)"
+        if command -v ldd >/dev/null 2>&1; then
+            if ldd --version 2>&1 | head -1 | grep -qi 'musl'; then
+                return 0
+            fi
+        fi
+        # 3) 发行版文件兜底：Alpine 特征
+        [ -f /etc/alpine-release ] && return 0
+        return 1
     }
 fi
 

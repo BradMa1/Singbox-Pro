@@ -486,6 +486,20 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/BradMa1/Singbox-Pro/refs
 
 ## 更新日志
 
+### v2.2.18 (2026-12-03)
+**修 Alpine/musl 系统下载 glibc 核心 → sing-box 段错误**
+
+- **根因**：sing-box 官方 release 分 glibc / musl 两种包（`linux-amd64.tar.gz` 是 glibc 版，
+  `linux-amd64-musl.tar.gz` 才是 musl 版）。旧脚本对 Alpine 的判断有缺陷：
+  - `install.sh` 用 `[ "$OS" == "alpine" ]`，但 `OS` 变量依赖 `_step_deps` 的副作用、且可能被覆盖 → 首次安装永远下成 glibc 版；
+  - `singbox.sh` 用 `[ -f /etc/alpine-release ]`，只认 Alpine 文件，其他 musl 发行版（Void/VyOS/某些容器）会漏判。
+- **表现**：Alpine 容器上 `sing-box version` / `check` 直接 `Segmentation fault`（退出码 139），
+  `ldd` 报 `Not a valid dynamic program`（glibc 二进制跑在 musl 加载器上）。
+- **修法**：新增 `_is_musl()`（SSOT，`lib/core.sh`），按「动态加载器 `/lib/ld-musl-*.so.1` → `ldd --version` 输出含 musl → `/etc/alpine-release`」三级探测，
+  可靠且不依赖 `/etc/os-release`；`install.sh` / `singbox.sh` 下载核心时统一改用 `_is_musl()` 判断，
+  命中就下 `-musl` 包。`install.sh` 补了 `_is_musl` 兜底定义（curl 管道首次安装、core 未下载场景）。
+- 自测 62 项全过（新增 `_is_musl` 用例：glibc/macOS 环境不得误判为 musl）。
+
 ### v2.2.17 (2026-11-12)
 **修「证书到期当天，AnyTLS/Hy2/TUIC 同时连不上」：续期成功了，但没有落到 cert.pem**
 

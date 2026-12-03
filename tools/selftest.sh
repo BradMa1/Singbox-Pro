@@ -97,6 +97,14 @@ _t "100.128.0.1 不是 CGNAT"  1 "100.128.0.1"
 _t "140.245.60.28 是公网"    1 "140.245.60.28"
 _t "2603:c02b::7c 是公网"    1 "2603:c02b:30a:cd00::7c"
 
+# _is_musl：在 glibc/macOS 环境必须返回 1（非 musl），且函数能被 source 加载不崩。
+# 这里无法在测试机伪造 /lib/ld-musl-*，但能验证「不误判成 musl」这一方向。
+if _is_musl 2>/dev/null; then
+    _no "_is_musl 在本机误判为 musl"
+else
+    _ok "_is_musl 在 glibc/macOS 环境正确返回非 musl"
+fi
+
 echo ""
 echo "── 3. 入口 IP 探测（_get_public_ip）───────"
 # 3.1 网卡有公网 IP → 优先用网卡，不该去问 API

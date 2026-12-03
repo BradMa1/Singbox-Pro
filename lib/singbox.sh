@@ -29,8 +29,10 @@ _sb_install_core() {
     local version="${1:-${SB_VERSION:-1.13.14}}"
     local tmp_dir=$(mktemp -d)
     local pkg_name="sing-box-${version}-linux-${arch}"
-    # Alpine 使用 musl libc，需下载 musl 专用版本
-    [ -f /etc/alpine-release ] && pkg_name="${pkg_name}-musl"
+    # musl libc（Alpine 等）需下载 musl 专用包，否则 glibc 二进制在 musl 系统上直接段错误
+    if _is_musl; then
+        pkg_name="${pkg_name}-musl"
+    fi
     local base_url="https://github.com/SagerNet/sing-box/releases/download/v${version}"
 
     _info "正在下载 sing-box v${version} (${arch})..."

@@ -6,7 +6,7 @@
 # ============================================================
 set -euo pipefail
 
-export SCRIPT_VERSION="2.2.17"
+export SCRIPT_VERSION="2.2.18"
 # PROJECT_VERSION(SSOT) 由 lib/core.sh 定义；若已下载 lib 则提前 source 以获取真实版本号，
 # 否则用上面的兜底字面量（首次 curl 管道安装、lib 尚未下载的场景）。
 
@@ -61,6 +61,21 @@ if ! declare -f _get_arch >/dev/null 2>&1; then
 _get_arch() {
     local a=$(uname -m)
     case $a in x86_64|amd64) echo "amd64" ;; aarch64|arm64) echo "arm64" ;; *) echo "amd64" ;; esac
+}
+fi
+
+# _is_musl 已由 core.sh（SSOT）统一定义；此处兜底定义供 curl 管道首次安装（core 未下载）使用。
+if ! declare -f _is_musl >/dev/null 2>&1; then
+_is_musl() {
+    if compgen -G '/lib/ld-musl-*.so.1' >/dev/null 2>&1 || \
+       compgen -G '/usr/lib/ld-musl-*.so.1' >/dev/null 2>&1; then
+        return 0
+    fi
+    if command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | head -1 | grep -qi 'musl'; then
+        return 0
+    fi
+    [ -f /etc/alpine-release ] && return 0
+    return 1
 }
 fi
 
@@ -253,8 +268,13 @@ _step_singbox() {
 
     local arch=$(_get_arch)
     local pkg="sing-box-${version}-linux-${arch}"
-    # Alpine 使用 musl libc，需下载 musl 专用版本
-    [ "$OS" == "alpine" ] && pkg="${pkg}-musl"
+    # musl libc（Alpine 等）需下载 musl 专用包，否则 glibc 二进制在 musl 系统上直接段错误
+    # 注意：不能用 $OS 变量（依赖 _step_deps 的副作用，且 alpine 的 ID 也可能被覆盖），
+    # 改为直接探测动态加载器，可靠且不依赖 /etc/os-release。
+    if _is_musl; then
+        pkg="${pkg}-musl"
+        _info "检测到 musl libc，使用 musl 专用核心包"
+    fi
     local url="https://github.com/SagerNet/sing-box/releases/download/v${version}/${pkg}.tar.gz"
 
     _info "正在下载 sing-box v${version} (${arch})..."
