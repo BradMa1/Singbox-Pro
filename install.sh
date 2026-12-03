@@ -175,6 +175,49 @@ WRAP
     return 1
 }
 
+# apt 源自愈：apt-get update 失败时，若 sources 指向已知失效的第三方镜像，
+# 自动替换为官方源 (deb.debian.org / security.debian.org) 后重试一次。
+# 只处理「镜像源失效」这一种确定性问题，不碰其它 apt 故障；替换前先备份，可回滚。
+_apt_self_heal() {
+    # 仅 Debian/Ubuntu 系有意义；且需有 apt-get 与 root 权限
+    command -v apt-get >/dev/null 2>&1 || return 1
+    [ "$(id -u)" = "0" ] || return 1
+
+    # 已知失效/不可靠的第三方镜像域名（含子域），命中即换官方源
+    local bad_domains="cloudflaremirrors.com|mirrors.cloud.tencent.com|azure.archive.ubuntu.com"
+    local codename
+    codename="${VERSION_CODENAME:-${UBUNTU_CODENAME:-bookworm}}"
+
+    local f changed=0
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+        [ -f "$f" ] || continue
+        # 未命中坏镜像则跳过
+        grep -qE "https?://[^ ]*(${bad_domains})" "$f" 2>/dev/null || continue
+
+        _warn "检测到失效第三方镜像源 ($(grep -oE "${bad_domains}" "$f" | sort -u | tr '\n' ' '))，尝试替换为官方源..."
+        cp -a "$f" "${f}.bak.$(date +%s)" 2>/dev/null || true
+
+        # 逐行替换：把指向坏镜像的 deb/deb-src 行替换为官方源
+        sed -i -E \
+            -e "s#https?://[^ ]*(${bad_domains})[^ ]*#http://deb.debian.org/debian#g" \
+            -e "s#(http://deb.debian.org/debian[^ ]*)-(security|updates)#\1#g" \
+            "$f" 2>/dev/null
+
+        # 确保官方源与 security 源存在（幂等，不重复添加）
+        if ! grep -q "deb.debian.org/debian" "$f"; then
+            echo "deb http://deb.debian.org/debian ${codename} main contrib non-free non-free-firmware" >> "$f"
+        fi
+        if ! grep -q "security.debian.org/debian-security" "$f"; then
+            echo "deb http://security.debian.org/debian-security ${codename}-security main contrib non-free non-free-firmware" >> "$f"
+        fi
+        changed=1
+    done
+
+    [ "$changed" = "1" ] || return 1
+    _info "已替换为官方源，重新执行 apt-get update..."
+    apt-get update -qq 2>&1 | tail -8
+}
+
 _step_deps() {
     _info "正在安装系统依赖..."
 
@@ -196,7 +239,10 @@ _step_deps() {
             _info "更新 apt 软件源 (apt-get update)..."
             # 容器常无有效软件源/离线：更新失败不致命，仅警告并继续
             if ! apt-get update -qq 2>&1 | tail -8; then
-                _warn "apt-get update 失败（容器可能无有效软件源或离线），将尝试直接安装已有索引的包"
+                # 先尝试自愈：失效第三方镜像 → 官方源，再重试一次
+                if ! _apt_self_heal; then
+                    _warn "apt-get update 失败（容器可能无有效软件源或离线），将尝试直接安装已有索引的包"
+                fi
             fi
             _info "安装依赖: curl wget git openssl jq tar gzip net-tools iproute2 dnsutils"
             # 安装失败不再静默中止（此前因 set -e + 输出被吞导致卡死无提示）
