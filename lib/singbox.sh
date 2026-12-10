@@ -37,30 +37,27 @@ _sb_install_core() {
 
     _info "正在下载 sing-box v${version} (${arch})..."
 
-    # P0-1：下载 sing-box 必须校验官方校验和文件，失败关闭。
-    # 优先用 ${pkg}.tar.gz.sha256sum，其次用 releases 的 checksums.txt；
-    # 两者都拿不到时拒绝安装，不静默装一个没验过的二进制。
-    # TODO：若上游改名/取消该校验和文件，在此更新文件名，不要直接删校验。
-    local sums_url=""
-    if _download "${base_url}/${pkg_name}.tar.gz.sha256sum" "${tmp_dir}/sums" 2>/dev/null && [ -s "${tmp_dir}/sums" ]; then
-        sums_url="${base_url}/${pkg_name}.tar.gz.sha256sum"
-    elif _download "${base_url}/checksums.txt" "${tmp_dir}/sums" 2>/dev/null && [ -s "${tmp_dir}/sums" ]; then
-        sums_url="${base_url}/checksums.txt"
+    # P0-1（2026-12-10 修）：SagerNet 1.13.14 的 release 不提供任何校验和文件
+    # （没有 .sha256sum，也没有 checksums.txt，已核对 release 资产列表），
+    # 旧写法“拿不到校验和文件就拒绝安装”会让所有全新安装都失败。
+    # 改为用 lib/core.sh 的 _sb_core_sha256() 查 pinned SHA256 校验；
+    # 查不到该包名的哈希 = 无法验证，失败关闭，绝不静默装没验过的二进制。
+    # SB_VERSION 一改必须同步更新 _sb_core_sha256 里的哈希表。
+    local expected_sha=""
+    if declare -f _sb_core_sha256 >/dev/null 2>&1; then
+        expected_sha="$(_sb_core_sha256 "$pkg_name" 2>/dev/null || true)"
     fi
-    # 校验和文件拿不到 = 无法验证，失败关闭，不装没验过的二进制。
-    if [ -z "$sums_url" ]; then
-        _error "拿不到 sing-box 官方校验和文件（${pkg_name}.tar.gz.sha256sum / checksums.txt），拒绝安装"
+    if [ -z "$expected_sha" ]; then
+        _error "没有 sing-box ${pkg_name}.tar.gz 的 pinned SHA256（SB_VERSION=${version} 未在 _sb_core_sha256 登记），拒绝安装"
         rm -rf "$tmp_dir"
         return 1
     fi
-    # 注意：压缩包落盘用 ${pkg_name}.tar.gz 这个文件名，校验和文件里登记的
-    # 就是这个名字，_verify_against_checksums_file 靠文件名匹配。
-    # GitHub 主源（_dl_verified：有校验和文件时校验通过才落盘，失败即拒绝）
-    if ! _dl_verified "${base_url}/${pkg_name}.tar.gz" "${tmp_dir}/${pkg_name}.tar.gz" "" "$sums_url"; then
-        # 镜像源回退：镜像也要走同一套校验，校验和文件仍从官方主源取
+    # GitHub 主源（_dl_verified：用 pinned 哈希校验，校验通过才落盘，失败即拒绝）
+    if ! _dl_verified "${base_url}/${pkg_name}.tar.gz" "${tmp_dir}/${pkg_name}.tar.gz" "$expected_sha"; then
+        # 镜像源回退：镜像也要走同一套 pinned 哈希校验
         _warn "GitHub 下载失败，尝试镜像源..."
         local mirror_url="${GH_PROXY:-https://ghproxy.net/}https://github.com/SagerNet/sing-box/releases/download/v${version}/${pkg_name}.tar.gz"
-        if ! _dl_verified "${mirror_url}" "${tmp_dir}/${pkg_name}.tar.gz" "" "$sums_url"; then
+        if ! _dl_verified "${mirror_url}" "${tmp_dir}/${pkg_name}.tar.gz" "$expected_sha"; then
             _error "sing-box 下载或校验失败，请检查网络（校验失败时绝不安装）"
             rm -rf "$tmp_dir"
             return 1

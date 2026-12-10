@@ -642,7 +642,8 @@ fi
 # TODO(P0-1)：以下下载的上游目前没有稳定的官方校验和文件，待固定版本后在此 pin SHA256：
 #   cloudflared latest 二进制、warp-plus v1.2.6 zip、acme.sh master 单文件、dnsapi 插件、
 #   jq 1.7.1（可尝试 ${jq_url}.sha256）、openssl-crossbuild 3.5.0 .deb。
-#   sing-box 走官方校验和文件路径（见 _sb_install_core / install.sh _step_singbox）。
+#   sing-box 不走这条路：SagerNet 1.13.14 不提供校验和文件，改用下面的
+#   _sb_core_sha256() pinned SHA256（见 _sb_install_core / install.sh _step_singbox）。
 if ! declare -f _verify_sha256 >/dev/null 2>&1; then
     _verify_sha256() {
         local file="$1" expected="$2"
@@ -664,6 +665,39 @@ if ! declare -f _verify_against_checksums_file >/dev/null 2>&1; then
         [ -n "$line" ] || line="$(grep -F " *$base" "$sums" 2>/dev/null | head -1)"
         [ -n "$line" ] || return 1
         (cd "$(dirname "$file")" && printf '%s\n' "$line" | sha256sum -c - >/dev/null 2>&1)
+    }
+fi
+# --- sing-box 核心包 pinned SHA256（SB_VERSION=1.13.14 专用） ---
+# _sb_core_sha256 <包名>：返回该包的官方 SHA256，查不到返回空（调用方必须失败关闭）。
+# 包名接受 "sing-box-1.13.14-linux-amd64" 或带 ".tar.gz" 后缀两种写法。
+# 为什么必须 pin 在这里：SagerNet sing-box 1.13.14 的 release 不提供任何校验和文件
+# （没有 .sha256sum，也没有 checksums.txt，2026-12-10 已核对过 release 资产列表），
+# 所以“下载官方校验和文件再校验”这条路根本走不通，旧写法会让所有全新安装都失败。
+# 哈希仅对 SB_VERSION=1.13.14 有效；SB_VERSION 一改必须同步更新这张表，
+# 否则 _sb_install_core / install.sh _step_singbox 会因查不到哈希而拒绝安装。
+# 重新计算方法：从 https://github.com/SagerNet/sing-box/releases/download/v<版本>/
+# 下载对应 tar.gz，执行 sha256sum <文件>，把输出的哈希填到下面对应包名后。
+# 注意：install.sh 顶部有一份同名兜底定义（curl 管道首次安装时 core.sh 还没下载），
+# 两处哈希表必须保持同步，改一处时另一处也要改。
+if ! declare -f _sb_core_sha256 >/dev/null 2>&1; then
+    _sb_core_sha256() {
+        local pkg="${1:-}"
+        pkg="${pkg%.tar.gz}"
+        case "$pkg" in
+            sing-box-1.13.14-linux-amd64)
+                printf '%s' "f48703461a15476951ac4967cdad339d986f4b8096b4eb3ff0829a500502d697" ;;
+            sing-box-1.13.14-linux-amd64-musl)
+                printf '%s' "d5b46de6498427bccfeb87dbafcde4dbefdfe35680020d07d286ad915f0bfb34" ;;
+            sing-box-1.13.14-linux-arm64)
+                printf '%s' "4742df6a4314e8ecc41736849fca6d73b8f9e91b6e8b06ee794ff17ba180579e" ;;
+            sing-box-1.13.14-linux-arm64-musl)
+                printf '%s' "edec18488af35a93cf8b362063146fdd7b557ef9862710ee77a1f4adb5c70118" ;;
+            # 查不到的包名只输出空，不返回非零：调用方在 set -e 下用
+            # expected_sha="$(_sb_core_sha256 ...)" 捕获，函数返回非零会直接
+            # 把整个面板带走，显式的空值检查才走得到。
+            *) ;;
+        esac
+        return 0
     }
 fi
 if ! declare -f _dl_verified >/dev/null 2>&1; then

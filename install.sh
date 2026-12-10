@@ -79,6 +79,33 @@ _is_musl() {
 }
 fi
 
+# _sb_core_sha256 已由 core.sh（SSOT）统一定义；此处仅当 core 尚未加载时
+# （如 curl 管道首次安装、lib 尚未下载的场景）作为兜底定义，避免重复定义。
+# 注意：这份哈希表与 lib/core.sh 的同名函数是同一张表，SB_VERSION 升级时
+# 两处必须同步更新；_step_singbox 会在 core 下载后优先用 core.sh 的版本
+# （本函数已被定义时，core.sh 的守卫会跳过，不会重复定义）。
+# 哈希仅对 SB_VERSION=1.13.14 有效；重新计算方法见 lib/core.sh 同名函数注释。
+if ! declare -f _sb_core_sha256 >/dev/null 2>&1; then
+_sb_core_sha256() {
+    local pkg="${1:-}"
+    pkg="${pkg%.tar.gz}"
+    case "$pkg" in
+        sing-box-1.13.14-linux-amd64)
+            printf '%s' "f48703461a15476951ac4967cdad339d986f4b8096b4eb3ff0829a500502d697" ;;
+        sing-box-1.13.14-linux-amd64-musl)
+            printf '%s' "d5b46de6498427bccfeb87dbafcde4dbefdfe35680020d07d286ad915f0bfb34" ;;
+        sing-box-1.13.14-linux-arm64)
+            printf '%s' "4742df6a4314e8ecc41736849fca6d73b8f9e91b6e8b06ee794ff17ba180579e" ;;
+        sing-box-1.13.14-linux-arm64-musl)
+            printf '%s' "edec18488af35a93cf8b362063146fdd7b557ef9862710ee77a1f4adb5c70118" ;;
+        # 查不到的包名只输出空，不返回非零：调用方在 set -e 下用命令替换捕获，
+        # 函数返回非零会直接把整个安装脚本带走，显式的空值检查才走得到。
+        *) ;;
+    esac
+    return 0
+}
+fi
+
 # --- 下载 ---
 _dl() {
     curl -fsSL --connect-timeout 10 --max-time 120 "$1" -o "$2" 2>/dev/null || \
@@ -393,7 +420,14 @@ _step_deps() {
 # 第二步: 下载 sing-box 核心
 # ============================================================
 _step_singbox() {
-    # SB_VERSION 定义为 lib/core.sh（SSOT），模块已在前一步下载
+    # SB_VERSION 定义为 lib/core.sh（SSOT），模块已在前一步下载。
+    # _sb_core_sha256 也在 core.sh 里；若它还没加载（curl 管道首次安装），
+    # 在这里补 source 一次，否则下面查不到 pinned 哈希会失败关闭。
+    # 注意：core.sh 顶部的兜底 _sb_core_sha256 已在本文件定义时，
+    # core.sh 的守卫会跳过，不会重复定义，两份哈希表内容必须一致。
+    if ! declare -f _sb_core_sha256 >/dev/null 2>&1 && [ -f "${LIB_DIR}/core.sh" ]; then
+        source "${LIB_DIR}/core.sh" 2>/dev/null || true
+    fi
     if [ -z "${SB_VERSION:-}" ] && [ -f "${LIB_DIR}/core.sh" ]; then
         source "${LIB_DIR}/core.sh" 2>/dev/null || true
     fi
@@ -420,21 +454,21 @@ _step_singbox() {
     _info "正在下载 sing-box v${version} (${arch})..."
     local tmp=$(mktemp -d)
 
-    # P0-1：与 lib/singbox.sh:_sb_install_core 同一套校验——先拿官方校验和文件，
-    # 拿不到就拒绝安装；校验通过才落盘；解压前防 Tar-Slip。
-    # TODO：若上游改名/取消该校验和文件，在此更新文件名，不要直接删校验。
-    local sums_url=""
-    if _dl "$url.sha256sum" "${tmp}/sums" 2>/dev/null && [ -s "${tmp}/sums" ]; then
-        sums_url="${url}.sha256sum"
-    elif _dl "https://github.com/SagerNet/sing-box/releases/download/v${version}/checksums.txt" "${tmp}/sums" 2>/dev/null && [ -s "${tmp}/sums" ]; then
-        sums_url="https://github.com/SagerNet/sing-box/releases/download/v${version}/checksums.txt"
+    # P0-1（2026-12-10 修）：与 lib/singbox.sh:_sb_install_core 同一套校验——
+    # SagerNet 1.13.14 不提供任何校验和文件，旧写法“拿不到校验和文件就拒绝”
+    # 会让所有全新安装都失败。改为用 pinned SHA256（lib/core.sh
+    # _sb_core_sha256，curl 管道首次安装时见本文件顶部的同名兜底定义）校验；
+    # 查不到该包名的哈希就失败关闭，绝不静默装没验过的二进制。
+    local expected_sha=""
+    if declare -f _sb_core_sha256 >/dev/null 2>&1; then
+        expected_sha="$(_sb_core_sha256 "$pkg" 2>/dev/null || true)"
     fi
-    if [ -z "$sums_url" ]; then
+    if [ -z "$expected_sha" ]; then
         rm -rf "$tmp"
-        _err "拿不到 sing-box 官方校验和文件，拒绝安装（请手动核对后 pin SHA256）"
+        _err "没有 sing-box ${pkg}.tar.gz 的 pinned SHA256（SB_VERSION=${version} 未在 _sb_core_sha256 登记），拒绝安装"
     fi
-    if ! _dl_verified "$url" "${tmp}/${pkg}.tar.gz" "" "$sums_url" 2>/dev/null && \
-       ! _dl_verified "${GH_MIRROR:-https://ghproxy.net/}${url}" "${tmp}/${pkg}.tar.gz" "" "$sums_url" 2>/dev/null; then
+    if ! _dl_verified "$url" "${tmp}/${pkg}.tar.gz" "$expected_sha" 2>/dev/null && \
+       ! _dl_verified "${GH_MIRROR:-https://ghproxy.net/}${url}" "${tmp}/${pkg}.tar.gz" "$expected_sha" 2>/dev/null; then
         rm -rf "$tmp"
         _err "sing-box 下载或校验失败，请检查网络连接（校验失败时绝不安装）"
     fi

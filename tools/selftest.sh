@@ -545,6 +545,21 @@ else
     _no "私钥 644 时健康检查未报 fail"
 fi
 
+# 6.9 _sb_core_sha256：已知包名返回 pinned 哈希（带/不带 .tar.gz 后缀都行），
+# 未知包名/未知版本返回空——安装入口靠这个空值失败关闭，而不是静默装没验过的包。
+# 注意：这里的哈希是 2026-12-10 从 SagerNet 1.13.14 release 包算出的官方值，
+# SB_VERSION 一改必须同步更新 _sb_core_sha256 与本用例。
+if [ "$(_sb_core_sha256 "sing-box-1.13.14-linux-amd64.tar.gz")" = "f48703461a15476951ac4967cdad339d986f4b8096b4eb3ff0829a500502d697" ] && \
+   [ "$(_sb_core_sha256 "sing-box-1.13.14-linux-amd64-musl")" = "d5b46de6498427bccfeb87dbafcde4dbefdfe35680020d07d286ad915f0bfb34" ] && \
+   [ "$(_sb_core_sha256 "sing-box-1.13.14-linux-arm64.tar.gz")" = "4742df6a4314e8ecc41736849fca6d73b8f9e91b6e8b06ee794ff17ba180579e" ] && \
+   [ "$(_sb_core_sha256 "sing-box-1.13.14-linux-arm64-musl.tar.gz")" = "edec18488af35a93cf8b362063146fdd7b557ef9862710ee77a1f4adb5c70118" ] && \
+   [ -z "$(_sb_core_sha256 "sing-box-1.13.14-linux-armv7.tar.gz")" ] && \
+   [ -z "$(_sb_core_sha256 "sing-box-9.9.9-linux-amd64.tar.gz")" ]; then
+    _ok "_sb_core_sha256 已知包返回 pinned 哈希、未知包返回空"
+else
+    _no "_sb_core_sha256 哈希表异常"
+fi
+
 echo ""
 echo "────────────────────────────────────────────"
 if [ "$FAIL" -eq 0 ]; then
