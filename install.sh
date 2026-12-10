@@ -98,6 +98,63 @@ _dl_with_fallback() {
     return 1
 }
 
+# P0-1 校验兜底：core.sh 已加载时用它的 _verify_sha256/_dl_verified/_check_tar_members；
+# curl 管道首次安装（core 未下载）时用下面这份简化版，语义一致：有期望哈希或
+# 校验和文件时必须校验通过才落盘，两者都没有时只做大小检查并明确告警（TODO pin SHA256）。
+if ! declare -f _verify_sha256 >/dev/null 2>&1; then
+_verify_sha256() {
+    local file="$1" expected="$2"
+    [ -f "$file" ] && [ -n "$expected" ] || return 1
+    command -v sha256sum >/dev/null 2>&1 || return 1
+    [ "$(sha256sum "$file" 2>/dev/null | awk '{print $1}')" = "$expected" ]
+}
+fi
+if ! declare -f _verify_against_checksums_file >/dev/null 2>&1; then
+_verify_against_checksums_file() {
+    local file="$1" sums="$2" base="${3:-$(basename "$file")}"
+    [ -f "$file" ] && [ -f "$sums" ] || return 1
+    command -v sha256sum >/dev/null 2>&1 || return 1
+    local line
+    line="$(grep -F "  $base" "$sums" 2>/dev/null | head -1)"
+    [ -n "$line" ] || line="$(grep -F " *$base" "$sums" 2>/dev/null | head -1)"
+    [ -n "$line" ] || return 1
+    (cd "$(dirname "$file")" && printf '%s\n' "$line" | sha256sum -c - >/dev/null 2>&1)
+}
+fi
+if ! declare -f _dl_verified >/dev/null 2>&1; then
+_dl_verified() {
+    local url="$1" target="$2" expected="${3:-}" sums_url="${4:-}"
+    local tmp="${target}.dl.$(date +%s).$$"
+    _dl "$url" "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    # 注意：install.sh 的 _err() 会直接 exit 1，这里必须用 _warn + return 1，
+    # 否则一次校验失败会把整个安装脚本带走，调用方的镜像回退永远走不到。
+    [ -s "$tmp" ] || { _warn "下载为空: $url"; rm -f "$tmp"; return 1; }
+    if [ -n "$sums_url" ]; then
+        local sums_tmp="${tmp}.sums"
+        if _dl "$sums_url" "$sums_tmp" 2>/dev/null && [ -s "$sums_tmp" ]; then
+            if _verify_against_checksums_file "$tmp" "$sums_tmp" "$(basename "$target")"; then
+                rm -f "$sums_tmp"; mv -f "$tmp" "$target"; return 0
+            fi
+            _warn "校验和不匹配，拒绝安装: $url"; rm -f "$tmp" "$sums_tmp"; return 1
+        fi
+        _warn "无法下载官方校验和文件，拒绝安装: $sums_url"; rm -f "$tmp" "$sums_tmp"; return 1
+    fi
+    if [ -n "$expected" ]; then
+        if _verify_sha256 "$tmp" "$expected"; then mv -f "$tmp" "$target"; return 0; fi
+        _warn "校验和不匹配，拒绝安装: $url"; rm -f "$tmp"; return 1
+    fi
+    # TODO(P0-1)：上游无稳定校验和文件时才走这条分支，仅做大小检查，尽快固定版本 pin SHA256。
+    _warn "无官方校验和可用，仅做大小检查（TODO：固定版本后 pin SHA256）: $url"
+    mv -f "$tmp" "$target"; return 0
+}
+fi
+if ! declare -f _check_tar_members >/dev/null 2>&1; then
+_check_tar_members() {
+    tar -tzf "$1" 2>/dev/null | grep -qE '(^/|(^|\/)\.\.(\/|$))' && return 1
+    return 0
+}
+fi
+
 # ============================================================
 # 第一步: 安装系统依赖
 # ============================================================
@@ -110,7 +167,13 @@ _ensure_jq() {
     local arch
     arch=$(_get_arch)
     local jq_url="https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-${arch}"
-    if _dl_with_fallback "$jq_url" "/usr/local/bin/jq" "jq 静态二进制"; then
+    # P0-1：先尝试用官方 .sha256 文件校验（jq 1.7.1 发布页提供同名 .sha256 文件）；
+    # 拿不到校验和文件时退回 _dl_verified 的大小检查分支（会明确告警），
+    # 绝不走无校验的 _dl_with_fallback。
+    # TODO：手动核对 jq 1.7.1 官方 SHA256 后，在此 pin 为常量 JQ_SHA256_1_7_1，
+    # 改为 _dl_verified "$jq_url" "/usr/local/bin/jq" "$JQ_SHA256_1_7_1"。
+    if _dl_verified "$jq_url" "/usr/local/bin/jq" "" "${jq_url}.sha256" 2>/dev/null || \
+       _dl_verified "$jq_url" "/usr/local/bin/jq" 2>/dev/null; then
         chmod +x /usr/local/bin/jq
         # 确保 /usr/local/bin 在 PATH（root 通常已在）
         export PATH="/usr/local/bin:${PATH}"
@@ -135,7 +198,10 @@ _ensure_openssl() {
     local ossl_url="https://github.com/userdocs/openssl-crossbuild/releases/download/${ver}/ubuntu-noble-openssl-${deb_arch}.deb"
     local tmp
     tmp=$(mktemp -d)
-    if ! _dl_with_fallback "$ossl_url" "${tmp}/openssl.deb" "openssl 静态二进制"; then
+    # P0-1：.deb 走 _dl_verified（上游无稳定校验和文件时只做大小检查并告警）。
+    # TODO：固定 openssl-crossbuild 3.5.0 后，在此 pin 官方 SHA256。
+    if ! _dl_verified "$ossl_url" "${tmp}/openssl.deb" 2>/dev/null && \
+       ! _dl_verified "${GH_MIRROR:-https://ghproxy.net/}${ossl_url}" "${tmp}/openssl.deb" 2>/dev/null; then
         rm -rf "$tmp"
         return 1
     fi
@@ -185,8 +251,30 @@ _apt_self_heal() {
 
     # 已知失效/不可靠的第三方镜像域名（含子域），命中即换官方源
     local bad_domains="cloudflaremirrors.com|mirrors.cloud.tencent.com|azure.archive.ubuntu.com"
-    local codename
-    codename="${VERSION_CODENAME:-${UBUNTU_CODENAME:-bookworm}}"
+    # 高优先级修复：旧写法 codename 兜底是 bookworm（Debian），Ubuntu 上缺 codename
+    # 时会把 Debian 源写进 Ubuntu，apt 直接坏掉；且第二条 sed 会把 -security 后缀去掉。
+    # 现在按发行版分开：Debian → deb.debian.org，Ubuntu → archive.ubuntu.com，
+    # codename 必须与当前发行版匹配，否则拒绝自愈（只告警，不写错源）。
+    local os_id="${ID:-unknown}" codename="${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}"
+    local main_mirror="" sec_mirror="" sec_suite=""
+    case "$os_id" in
+        debian)
+            [ -n "$codename" ] || codename="bookworm"
+            main_mirror="http://deb.debian.org/debian"
+            sec_mirror="http://security.debian.org/debian-security"
+            sec_suite="${codename}-security"
+            ;;
+        ubuntu)
+            [ -n "$codename" ] || { _warn "无法确定 Ubuntu codename，跳过 apt 源自愈（不写错源）"; return 1; }
+            main_mirror="http://archive.ubuntu.com/ubuntu"
+            sec_mirror="http://security.ubuntu.com/ubuntu"
+            sec_suite="${codename}-security"
+            ;;
+        *)
+            _warn "未知发行版 ${os_id}，跳过 apt 源自愈"
+            return 1
+            ;;
+    esac
 
     local f changed=0
     for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
@@ -197,18 +285,24 @@ _apt_self_heal() {
         _warn "检测到失效第三方镜像源 ($(grep -oE "${bad_domains}" "$f" | sort -u | tr '\n' ' '))，尝试替换为官方源..."
         cp -a "$f" "${f}.bak.$(date +%s)" 2>/dev/null || true
 
-        # 逐行替换：把指向坏镜像的 deb/deb-src 行替换为官方源
-        sed -i -E \
-            -e "s#https?://[^ ]*(${bad_domains})[^ ]*#http://deb.debian.org/debian#g" \
-            -e "s#(http://deb.debian.org/debian[^ ]*)-(security|updates)#\1#g" \
-            "$f" 2>/dev/null
+        # 逐行替换：把指向坏镜像的 deb/deb-src 行替换为本发行版官方源。
+        # 注意：不再删 -security/-updates 后缀，那是合法的套件名一部分。
+        sed -i -E "s#https?://[^ ]*(${bad_domains})[^ ]*#${main_mirror}#g" "$f" 2>/dev/null
 
         # 确保官方源与 security 源存在（幂等，不重复添加）
-        if ! grep -q "deb.debian.org/debian" "$f"; then
-            echo "deb http://deb.debian.org/debian ${codename} main contrib non-free non-free-firmware" >> "$f"
+        if ! grep -qF "$main_mirror" "$f"; then
+            if [ "$os_id" = "debian" ]; then
+                echo "deb ${main_mirror} ${codename} main contrib non-free non-free-firmware" >> "$f"
+            else
+                echo "deb ${main_mirror} ${codename} main restricted universe multiverse" >> "$f"
+            fi
         fi
-        if ! grep -q "security.debian.org/debian-security" "$f"; then
-            echo "deb http://security.debian.org/debian-security ${codename}-security main contrib non-free non-free-firmware" >> "$f"
+        if ! grep -qF "$sec_mirror" "$f"; then
+            if [ "$os_id" = "debian" ]; then
+                echo "deb ${sec_mirror} ${sec_suite} main contrib non-free non-free-firmware" >> "$f"
+            else
+                echo "deb ${sec_mirror} ${sec_suite} main restricted universe multiverse" >> "$f"
+            fi
         fi
         changed=1
     done
@@ -326,12 +420,27 @@ _step_singbox() {
     _info "正在下载 sing-box v${version} (${arch})..."
     local tmp=$(mktemp -d)
 
-    if ! _dl_with_fallback "$url" "${tmp}/sing-box.tar.gz" "sing-box"; then
+    # P0-1：与 lib/singbox.sh:_sb_install_core 同一套校验——先拿官方校验和文件，
+    # 拿不到就拒绝安装；校验通过才落盘；解压前防 Tar-Slip。
+    # TODO：若上游改名/取消该校验和文件，在此更新文件名，不要直接删校验。
+    local sums_url=""
+    if _dl "$url.sha256sum" "${tmp}/sums" 2>/dev/null && [ -s "${tmp}/sums" ]; then
+        sums_url="${url}.sha256sum"
+    elif _dl "https://github.com/SagerNet/sing-box/releases/download/v${version}/checksums.txt" "${tmp}/sums" 2>/dev/null && [ -s "${tmp}/sums" ]; then
+        sums_url="https://github.com/SagerNet/sing-box/releases/download/v${version}/checksums.txt"
+    fi
+    if [ -z "$sums_url" ]; then
         rm -rf "$tmp"
-        _err "sing-box 下载失败，请检查网络连接"
+        _err "拿不到 sing-box 官方校验和文件，拒绝安装（请手动核对后 pin SHA256）"
+    fi
+    if ! _dl_verified "$url" "${tmp}/${pkg}.tar.gz" "" "$sums_url" 2>/dev/null && \
+       ! _dl_verified "${GH_MIRROR:-https://ghproxy.net/}${url}" "${tmp}/${pkg}.tar.gz" "" "$sums_url" 2>/dev/null; then
+        rm -rf "$tmp"
+        _err "sing-box 下载或校验失败，请检查网络连接（校验失败时绝不安装）"
     fi
 
-    tar -xzf "${tmp}/sing-box.tar.gz" -C "$tmp"
+    _check_tar_members "${tmp}/${pkg}.tar.gz" || { rm -rf "$tmp"; _err "sing-box 压缩包成员路径异常，拒绝解压"; }
+    tar -xzf "${tmp}/${pkg}.tar.gz" -C "$tmp"
     cp -f "${tmp}/${pkg}/sing-box" "$SINGBOX_BIN" 2>/dev/null || \
         cp -f "${tmp}/sing-box" "$SINGBOX_BIN" 2>/dev/null || {
         rm -rf "$tmp"

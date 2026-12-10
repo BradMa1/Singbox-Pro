@@ -36,19 +36,19 @@ _argo_install() {
     local arch=$(_get_arch)
     local cf_url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch}"
 
-    if _download "$cf_url" "$CLOUDFLARED_BIN"; then
+    # P0-1：走 _dl_verified（cloudflared latest 没有固定版本，官方也无稳定校验和文件，
+    # 目前只能做大小/可执行检查并告警）。下载后用 --version 实跑验证，跑不起来即拒绝。
+    # TODO：固定 cloudflared 版本后，在此 pin 官方 SHA256（releases 页的 .sha256 文件）。
+    if _dl_verified "$cf_url" "$CLOUDFLARED_BIN" 2>/dev/null || \
+       _dl_verified "${GH_PROXY:-https://ghproxy.net/}${cf_url}" "$CLOUDFLARED_BIN" 2>/dev/null; then
         chmod +x "$CLOUDFLARED_BIN"
-        _success "cloudflared 安装完成"
-        return 0
-    fi
-
-    # 镜像回退
-    _warn "主源下载失败，尝试镜像..."
-    local mirror_url="${GH_PROXY:-https://ghproxy.net/}${cf_url}"
-    if _download "$mirror_url" "$CLOUDFLARED_BIN"; then
-        chmod +x "$CLOUDFLARED_BIN"
-        _success "cloudflared 安装完成 (镜像)"
-        return 0
+        if "$CLOUDFLARED_BIN" --version >/dev/null 2>&1; then
+            _success "cloudflared 安装完成"
+            return 0
+        fi
+        _error "cloudflared 下载完成但无法运行，拒绝使用"
+        rm -f "$CLOUDFLARED_BIN"
+        return 1
     fi
 
     _error "cloudflared 安装失败"
@@ -112,12 +112,16 @@ _argo_start_systemd_temp() {
     _argo_ensure_service_template
     _info "正在启动临时 Argo 隧道 (端口 ${port})..."
     systemctl daemon-reload 2>/dev/null || true
+    # 高优先级修复：启动前记下时间戳，只取启动后的日志，否则旧隧道域名
+    # 会被误当成新隧道域名写进元数据。
+    local start_ts
+    start_ts="$(date +%s 2>/dev/null || echo 0)"
     systemctl enable --now "argo-tunnel@${port}" >/dev/null 2>&1
 
     local domain=""
     for i in $(seq 1 20); do
         sleep 1
-        domain=$( { journalctl -u "argo-tunnel@${port}" -n 60 --no-pager 2>/dev/null | grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' | tail -1; } || true)
+        domain=$( { journalctl -u "argo-tunnel@${port}" --since "@${start_ts}" --no-pager 2>/dev/null | grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' | tail -1; } || true)
         [ -n "$domain" ] && break
         [ "$((i % 3))" -eq 0 ] && _info "等待隧道就绪... (${i}s)"
     done
@@ -362,7 +366,9 @@ _argo_save_metadata() {
 _argo_remove_metadata() {
     local tag="$1"
     [ ! -f "$ARGO_METADATA_FILE" ] && return 0
-    _atomic_modify_json "$ARGO_METADATA_FILE" "del(.\"$tag\")"
+    # P0-5：tag 经 --arg 传值，不再拼进 jq 程序。
+    _validate_tag "$tag" || { _error "Argo 元数据删除失败: tag 无效: $tag"; return 1; }
+    _atomic_write_json "$ARGO_METADATA_FILE" --arg tag "$tag" 'del(.[$tag])'
 }
 
 _argo_list_nodes() {

@@ -6,3 +6,15 @@ __pycache__/
 nodes*.txt
 sub/
 *.yaml
+
+# P0-2 / 高优先级：凭据、Token、证书、私钥、日志、备份与中转脚本，绝不入库
+*.pem
+*.key
+*.token
+*.log
+relay-install*.sh
+.backup.*/
+config.json.backup.*
+config.json.failed.*
+*.bak.*
+*.bak

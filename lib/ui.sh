@@ -334,6 +334,12 @@ _ui_add_node_menu() {
         echo -ne "  ${proto_names[$ch]} 端口 (默认随机 ${p}): "
         read -r input_port
         p=${input_port:-$p}
+        # P0-5：添加节点也要校验端口 1-65535（修改节点已有校验，添加侧之前没有，
+        # 非法端口会进 JSON 导致合并失败且报错不直观）。非法时回退到随机端口并告警。
+        if ! _validate_port "$p"; then
+            _warn "端口 ${p} 无效（应为 1-65535），改用随机端口"
+            p=$(_random_port)
+        fi
         ports[$ch]=$p
     done
 
@@ -818,6 +824,11 @@ _ui_argo_add_temp() {
     local port=$(_random_port)
     read -p "本地监听端口 (默认随机: ${port}): " input_port
     port=${input_port:-$port}
+    if ! _validate_port "$port"; then
+        _error "端口无效（应为 1-65535）: $port"
+        read -p "按回车键返回..."
+        return
+    fi
 
     local uuid=$("$SINGBOX_BIN" generate uuid 2>/dev/null || _random_hex 16)
     local ws_path="/$(_random_hex 8)"

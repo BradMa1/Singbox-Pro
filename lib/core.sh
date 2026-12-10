@@ -531,18 +531,197 @@ if ! declare -f _check_port_occupied >/dev/null 2>&1; then
 fi
 
 # --- JSON 原子修改 ---
+# P0 修复：旧实现用固定 "${file}.tmp"，无锁、无 fsync，两个 sb 进程并发改配置会互相覆盖。
+# 现在用同目录 mktemp（保证 mv 是同文件系统原子替换）+ flock（有 flock 时串行化），
+# 写后校验 JSON 有效才替换，失败保留原文件。
 if ! declare -f _atomic_modify_json >/dev/null 2>&1; then
     _atomic_modify_json() {
         local file="$1" filter="$2"
         [ ! -f "$file" ] && return 1
-        local tmp="${file}.tmp"
-        if jq "$filter" "$file" > "$tmp" 2>/dev/null; then
-            mv "$tmp" "$file"
-        else
-            _error "JSON 修改失败: $file"
+        local dir tmp lock_fd
+        dir="$(dirname "$file")"
+        tmp="$(mktemp "${dir}/.sb-json.XXXXXX" 2>/dev/null)" || return 1
+        if command -v flock >/dev/null 2>&1; then
+            exec {lock_fd}>"${file}.lock" 2>/dev/null || lock_fd=""
+            if [ -n "$lock_fd" ]; then
+                flock "$lock_fd" 2>/dev/null || true
+            fi
+        fi
+        if jq "$filter" "$file" > "$tmp" 2>/dev/null && jq empty "$tmp" 2>/dev/null; then
+            chmod 600 "$tmp" 2>/dev/null || true
+            mv -f "$tmp" "$file"
+            [ -n "${lock_fd:-}" ] && exec {lock_fd}>&- 2>/dev/null || true
+            return 0
+        fi
+        _error "JSON 修改失败: $file"
+        rm -f "$tmp"
+        [ -n "${lock_fd:-}" ] && exec {lock_fd}>&- 2>/dev/null || true
+        return 1
+    }
+fi
+
+# _atomic_write_json <文件> [jq 选项...] <filter>：_atomic_modify_json 的带参版，
+# 用法：_atomic_write_json "$CONFIG_FILE" --argjson new "$json" '.inbounds += [$new]'
+# jq 选项必须在 filter 之前传，函数内部按此顺序调用 jq。
+if ! declare -f _atomic_write_json >/dev/null 2>&1; then
+    _atomic_write_json() {
+        local file="$1"; shift
+        [ -f "$file" ] || return 1
+        local dir tmp lock_fd filter
+        dir="$(dirname "$file")"
+        tmp="$(mktemp "${dir}/.sb-json.XXXXXX" 2>/dev/null)" || return 1
+        # 最后一个参数是 filter，前面的是 jq 选项（--arg/--argjson 等）
+        filter="${@: -1}"
+        set -- "${@:1:$#-1}"
+        if command -v flock >/dev/null 2>&1; then
+            exec {lock_fd}>"${file}.lock" 2>/dev/null || lock_fd=""
+            [ -n "$lock_fd" ] && flock "$lock_fd" 2>/dev/null || true
+        fi
+        if jq "$@" "$filter" "$file" > "$tmp" 2>/dev/null && jq empty "$tmp" 2>/dev/null; then
+            chmod 600 "$tmp" 2>/dev/null || true
+            mv -f "$tmp" "$file"
+            [ -n "${lock_fd:-}" ] && exec {lock_fd}>&- 2>/dev/null || true
+            return 0
+        fi
+        _error "JSON 修改失败: $file"
+        rm -f "$tmp"
+        [ -n "${lock_fd:-}" ] && exec {lock_fd}>&- 2>/dev/null || true
+        return 1
+    }
+fi
+
+# --- 输入白名单校验（P0-5：用户输入进 jq/配置前先收口） ---
+# 域名：RFC 1035 形状，拒绝引号、反斜杠、空白、Shell 元字符；长度 ≤253。
+if ! declare -f _validate_domain >/dev/null 2>&1; then
+    _validate_domain() {
+        local d="${1:-}"
+        [ -n "$d" ] || return 1
+        [ "${#d}" -le 253 ] || return 1
+        case "$d" in
+            *[!A-Za-z0-9.-]*|.*|*.|*..*) return 1 ;;
+        esac
+        printf '%s' "$d" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$' 2>/dev/null
+    }
+fi
+# 端口：纯数字且 1-65535。
+if ! declare -f _validate_port >/dev/null 2>&1; then
+    _validate_port() {
+        local p="${1:-}"
+        case "$p" in
+            ''|*[!0-9]*) return 1 ;;
+        esac
+        [ "$p" -ge 1 ] 2>/dev/null && [ "$p" -le 65535 ] 2>/dev/null
+    }
+fi
+# 名称/tag：拒绝引号、反斜杠、$、反引号、分号、管道、尖括号、括号等注入字符；长度 1-64。
+if ! declare -f _validate_name >/dev/null 2>&1; then
+    _validate_name() {
+        local n="${1:-}"
+        [ -n "$n" ] || return 1
+        [ "${#n}" -le 64 ] || return 1
+        case "$n" in
+            *\"*|*\'*|*\\*|*\$*|*\`*|*\;*|*\|*|*\&*|*\<*|*\>*|*\(*|*\)*|*\{*|*\}*|*\[*|*\]*|*$'\n'*) return 1 ;;
+        esac
+        return 0
+    }
+fi
+if ! declare -f _validate_tag >/dev/null 2>&1; then
+    _validate_tag() {
+        local t="${1:-}"
+        [ -n "$t" ] || return 1
+        printf '%s' "$t" | grep -qE '^[A-Za-z0-9._-]+$' 2>/dev/null
+    }
+fi
+
+# --- 下载校验（P0-1） ---
+# _verify_sha256 <文件> <期望 sha256>：失败关闭（返回 1），不删除文件，由调用方清理。
+# _verify_against_checksums_file <文件> <校验和文件> [文件名]：在官方校验和文件里找对应行校验。
+# _dl_verified <url> <目标> [期望 sha256] [校验和文件 url]：先下载到同目录临时文件，
+#   有期望哈希或校验和文件时必须校验通过才落盘；两者都没有时只做大小/可执行检查，
+#   并明确告警（见 TODO），绝不静默跳过校验这一步。
+# TODO(P0-1)：以下下载的上游目前没有稳定的官方校验和文件，待固定版本后在此 pin SHA256：
+#   cloudflared latest 二进制、warp-plus v1.2.6 zip、acme.sh master 单文件、dnsapi 插件、
+#   jq 1.7.1（可尝试 ${jq_url}.sha256）、openssl-crossbuild 3.5.0 .deb。
+#   sing-box 走官方校验和文件路径（见 _sb_install_core / install.sh _step_singbox）。
+if ! declare -f _verify_sha256 >/dev/null 2>&1; then
+    _verify_sha256() {
+        local file="$1" expected="$2"
+        [ -f "$file" ] || return 1
+        [ -n "$expected" ] || return 1
+        command -v sha256sum >/dev/null 2>&1 || { _warn "无 sha256sum，无法校验 $file"; return 1; }
+        local got
+        got="$(sha256sum "$file" 2>/dev/null | awk '{print $1}')"
+        [ -n "$got" ] && [ "$got" = "$expected" ]
+    }
+fi
+if ! declare -f _verify_against_checksums_file >/dev/null 2>&1; then
+    _verify_against_checksums_file() {
+        local file="$1" sums="$2" base="${3:-$(basename "$file")}"
+        [ -f "$file" ] && [ -f "$sums" ] || return 1
+        command -v sha256sum >/dev/null 2>&1 || return 1
+        local line
+        line="$(grep -F "  $base" "$sums" 2>/dev/null | head -1)"
+        [ -n "$line" ] || line="$(grep -F " *$base" "$sums" 2>/dev/null | head -1)"
+        [ -n "$line" ] || return 1
+        (cd "$(dirname "$file")" && printf '%s\n' "$line" | sha256sum -c - >/dev/null 2>&1)
+    }
+fi
+if ! declare -f _dl_verified >/dev/null 2>&1; then
+    _dl_verified() {
+        local url="$1" target="$2" expected="${3:-}" sums_url="${4:-}"
+        local tmp="${target}.dl.$(date +%s).$$"
+        if ! _download "$url" "$tmp" 2>/dev/null; then
             rm -f "$tmp"
             return 1
         fi
+        [ -s "$tmp" ] || { _error "下载为空: $url"; rm -f "$tmp"; return 1; }
+        if [ -n "$sums_url" ]; then
+            local sums_tmp="${tmp}.sums"
+            if _download "$sums_url" "$sums_tmp" 2>/dev/null && [ -s "$sums_tmp" ]; then
+                if _verify_against_checksums_file "$tmp" "$sums_tmp" "$(basename "$target")"; then
+                    rm -f "$sums_tmp"
+                    mv -f "$tmp" "$target"
+                    return 0
+                fi
+                _error "校验和不匹配，拒绝安装: $url"
+                rm -f "$tmp" "$sums_tmp"
+                return 1
+            fi
+            _error "无法下载官方校验和文件，拒绝安装（请手动核对后 pin SHA256）: $sums_url"
+            rm -f "$tmp" "$sums_tmp"
+            return 1
+        fi
+        if [ -n "$expected" ]; then
+            if _verify_sha256 "$tmp" "$expected"; then
+                mv -f "$tmp" "$target"
+                return 0
+            fi
+            _error "校验和不匹配，拒绝安装: $url"
+            rm -f "$tmp"
+            return 1
+        fi
+        # TODO(P0-1)：上游无稳定校验和文件时才走这条分支，仅做大小/可执行检查，
+        # 必须在调用处留 TODO 并尽快固定版本 pin SHA256，见本文件顶部注释。
+        _warn "无官方校验和可用，仅做大小检查（TODO：固定版本后 pin SHA256）: $url"
+        mv -f "$tmp" "$target"
+        return 0
+    }
+fi
+# --- 压缩包路径穿越防护（P0，高优先级） ---
+# tar/unzip 解压前先列出成员，拒绝绝对路径与 ../ 成员。
+if ! declare -f _check_tar_members >/dev/null 2>&1; then
+    _check_tar_members() {
+        local arc="$1"
+        tar -tzf "$arc" 2>/dev/null | grep -qE '(^/|(^|\/)\.\.(\/|$))' && return 1
+        return 0
+    }
+fi
+if ! declare -f _check_zip_members >/dev/null 2>&1; then
+    _check_zip_members() {
+        local arc="$1"
+        command -v unzip >/dev/null 2>&1 || return 1
+        unzip -l "$arc" 2>/dev/null | awk 'NR>3 && NF>=4 {print $4}' | grep -qE '(^/|(^|\/)\.\.(\/|$))' && return 1
+        return 0
     }
 fi
 

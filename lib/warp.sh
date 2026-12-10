@@ -40,19 +40,21 @@ _warp_install() {
     local zip_name="warp-plus_linux-${arch}.zip"
     local tmp_zip="${WARP_DIR}/${zip_name}"
 
-    # 下载 zip
-    if ! _download "${base_url}/${zip_name}" "$tmp_zip"; then
-        _warn "主源下载失败，尝试镜像..."
-        if ! _download "${GH_PROXY:-https://ghproxy.net/}${base_url}/${zip_name}" "$tmp_zip"; then
-            _error "warp-plus 下载失败"
-            return 1
-        fi
+    # P0-1：下载走 _dl_verified（warp-plus 目前无稳定官方校验和文件，
+    # 只能做大小检查并告警）。解压前先做 Zip-Slip 检查，拒绝 ../ 成员。
+    # TODO：固定版本后 pin warp-plus 官方 SHA256（releases 页校验和文件）。
+    if ! _dl_verified "${base_url}/${zip_name}" "$tmp_zip" 2>/dev/null && \
+       ! _dl_verified "${GH_PROXY:-https://ghproxy.net/}${base_url}/${zip_name}" "$tmp_zip" 2>/dev/null; then
+        _error "warp-plus 下载失败"
+        rm -f "$tmp_zip"
+        return 1
     fi
 
     # 解压
     if ! command -v unzip &>/dev/null; then
         _pkg_install unzip 2>/dev/null || { _error "请先安装 unzip"; rm -f "$tmp_zip"; return 1; }
     fi
+    _check_zip_members "$tmp_zip" || { _error "warp-plus 压缩包成员路径异常，拒绝解压"; rm -f "$tmp_zip"; return 1; }
     unzip -o "$tmp_zip" -d "$WARP_DIR" >/dev/null 2>&1 || { _error "解压失败"; rm -f "$tmp_zip"; return 1; }
     rm -f "$tmp_zip"
 
@@ -242,6 +244,8 @@ _warp_add_domain() {
     domain=$(echo "$domain" | sed 's/^\*\.\?//' | tr '[:upper:]' '[:lower:]' | xargs)
 
     [ -z "$domain" ] && return 1
+    # P0-5：域名先过白名单，非法域名直接拒绝，不进 jq/配置。
+    _validate_domain "$domain" || { _error "域名无效: $domain"; return 1; }
 
     # 初始化元数据
     _warp_init_metadata
@@ -261,7 +265,8 @@ _warp_add_domain() {
         [ "$def" = "$domain" ] && { is_default=true; break; }
     done
     if ! $is_default; then
-        _atomic_modify_json "$WARP_METADATA_FILE" ".custom_domains += [\"$domain\"]" 2>/dev/null || true
+        # P0-5：域名经 --arg 传值，不再拼进 jq 程序。
+        _atomic_write_json "$WARP_METADATA_FILE" --arg d "$domain" '.custom_domains += [$d]' 2>/dev/null || true
     fi
 
     # 添加 WARP DNS 服务器（如果没有）
@@ -302,14 +307,15 @@ _warp_remove_domain() {
     done
 
     # 从自定义域名列表移除
-    _atomic_modify_json "$WARP_METADATA_FILE" \
-        ".custom_domains -= [\"$domain\"]" 2>/dev/null || true
+    # P0-5：域名经 --arg 传值，不再拼进 jq 程序。
+    _atomic_write_json "$WARP_METADATA_FILE" --arg d "$domain" \
+        '.custom_domains -= [$d]' 2>/dev/null || true
 
     # 移除对应路由规则和 DNS 规则
-    _atomic_modify_json "$CONFIG_FILE" \
-        ".route.rules = [.route.rules[] | select(not (.outbound == \"$_WARP_ROUTE_TAG\" and .domain == [\"$domain\"]))]" 2>/dev/null || true
-    _atomic_modify_json "$CONFIG_FILE" \
-        ".dns.rules = [.dns.rules[] | select(not (.server == \"$_WARP_DNS_TAG\" and .domain == [\"$domain\"]))]" 2>/dev/null || true
+    _atomic_write_json "$CONFIG_FILE" --arg tag "$_WARP_ROUTE_TAG" --arg d "$domain" \
+        '.route.rules = [.route.rules[] | select(not (.outbound == $tag and .domain == [$d]))]' 2>/dev/null || true
+    _atomic_write_json "$CONFIG_FILE" --arg tag "$_WARP_DNS_TAG" --arg d "$domain" \
+        '.dns.rules = [.dns.rules[] | select(not (.server == $tag and .domain == [$d]))]' 2>/dev/null || true
 
     _info "已从 WARP 分流移除: $domain"
 }
@@ -355,9 +361,11 @@ _warp_add_outbound() {
         _atomic_modify_json "$CONFIG_FILE" ".outbounds += [$outbound_json]"
     fi
 
-    # 添加到 proxy 选择器
-    _atomic_modify_json "$CONFIG_FILE" \
-        "(.outbounds[] | select(.tag == \"proxy\") | .outbounds) += [\"$tag\"]" 2>/dev/null || true
+    # 添加到 proxy 选择器（中优先级修复：先判成员，重复执行不再追加重复项）
+    if ! jq -e --arg tag "$tag" '.outbounds[] | select(.tag == "proxy") | .outbounds | index($tag)' "$CONFIG_FILE" >/dev/null 2>&1; then
+        _atomic_write_json "$CONFIG_FILE" --arg tag "$tag" \
+            '(.outbounds[] | select(.tag == "proxy") | .outbounds) += [$tag]' 2>/dev/null || true
+    fi
 
     # 标记 WARP 已启用
     _warp_init_metadata

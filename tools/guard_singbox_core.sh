@@ -82,6 +82,24 @@ if ! curl -m 300 -sL -o "$TMP/sb.tar.gz" "$URL" || [ ! -s "$TMP/sb.tar.gz" ]; th
   echo "     https://github.com/SagerNet/sing-box/releases/tag/v$LOCK_VER"
   rm -rf "$TMP"; exit 1
 fi
+# P0-1：尝试用官方校验和文件校验（sing-box releases 提供 checksums.txt /
+# <包名>.tar.gz.sha256sum）；拿不到时只做大小检查并明确告警，不静默安装。
+# TODO：手动核对 sing-box $LOCK_VER darwin 包的官方 SHA256 后，在此 pin 为常量。
+SUMS_URL="https://github.com/SagerNet/sing-box/releases/download/v$LOCK_VER/sing-box-$LOCK_VER-darwin-$SB_ARCH.tar.gz.sha256sum"
+if curl -m 60 -sL -o "$TMP/sums" "$SUMS_URL" 2>/dev/null && [ -s "$TMP/sums" ]; then
+  if ! (cd "$TMP" && grep -F "sing-box-$LOCK_VER-darwin-$SB_ARCH.tar.gz" sums | sha256sum -c - >/dev/null 2>&1); then
+    echo "[✗] 校验和不匹配，拒绝安装（请手动核对后 pin SHA256）"
+    rm -rf "$TMP"; exit 1
+  fi
+  echo "[✓] 校验和通过"
+else
+  echo "[!] 拿不到官方校验和文件，仅做大小检查（TODO：固定版本后 pin SHA256）"
+fi
+# 高优先级：解压前拒绝绝对路径 / ../ 成员，防 Tar-Slip。
+if tar -tzf "$TMP/sb.tar.gz" 2>/dev/null | grep -qE '(^/|(^|\/)\.\.(\/|$))'; then
+  echo "[✗] 压缩包成员路径异常，拒绝解压"
+  rm -rf "$TMP"; exit 1
+fi
 tar -xzf "$TMP/sb.tar.gz" -C "$TMP"
 SRC=$(find "$TMP" -type f -name sing-box | head -1)
 

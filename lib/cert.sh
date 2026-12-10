@@ -113,6 +113,15 @@ _cert_acme_install() {
                 printf '  %-46s 写入失败: %s\n' "$(printf '%s' "$u" | cut -c1-46)" "$ACME_HOME" >>"$diag"
                 continue
             fi
+            # P0-1：acme.sh master 单文件无稳定官方校验和，只能做大小 + 文件头
+            # （首行必须是 #! 的 shell 脚本）+ --version 实跑三重检查。
+            # TODO：固定 acme.sh 版本后 pin 官方 SHA256，不要只靠大小判断。
+            local _first=""
+            IFS= read -r _first < "$ACME_HOME/acme.sh" 2>/dev/null || true
+            case "$_first" in
+                '#!'*) ;;
+                *) printf '  %-46s 内容异常(首行不是脚本)\n' "$(printf '%s' "$u" | cut -c1-46)" >>"$diag"; continue ;;
+            esac
             chmod +x "$ACME_HOME/acme.sh" 2>/dev/null || true
             if "$ACME_HOME/acme.sh" --version >/dev/null 2>&1; then
                 printf '  %-46s 成功 (%sB)\n' "$(printf '%s' "$u" | cut -c1-46)" "$sz" >>"$diag"
@@ -247,6 +256,9 @@ _cert_reload_singbox() {
 # renew hook 命令串: 路径在注册时展开成绝对路径 (cron/timer 环境没有我们的变量)
 _cert_renew_hook_cmd() {
     local domain="$1"
+    # 高优先级修复：域名先过白名单，含单引号等字符直接拒绝，否则拼进单引号
+    # shell 命令会破坏 hook。路径本身来自固定目录，不含用户输入。
+    _validate_domain "$domain" || return 1
     printf "cp -f '%s' '%s' && cp -f '%s' '%s' && chmod 644 '%s' && chmod 600 '%s' && (systemctl restart sing-box || true)" \
         "${CERT_ACME_DIR}/${domain}/fullchain.pem" "${SINGBOX_DIR}/cert.pem" \
         "${CERT_ACME_DIR}/${domain}/privkey.pem" "${SINGBOX_DIR}/key.pem" \
@@ -545,6 +557,10 @@ _cert_ensure_dns_plugin() {
         rm -f "${dst}.tmp"
         if curl -fsSL --connect-timeout 8 --max-time 40 "$u" -o "${dst}.tmp" 2>/dev/null; then
             sz=$(wc -c < "${dst}.tmp" 2>/dev/null || echo 0)
+            # P0-1：插件同样无稳定校验和，大小 + 首行 #! 检查，TODO 固定版本后 pin SHA256。
+            local _pfirst=""
+            IFS= read -r _pfirst < "${dst}.tmp" 2>/dev/null || true
+            case "$_pfirst" in '#!'*) ;; *) continue ;; esac
             if [ "${sz:-0}" -gt 500 ]; then
                 if mv -f "${dst}.tmp" "$dst" 2>/dev/null; then
                     chmod +x "$dst" 2>/dev/null || true
@@ -669,6 +685,8 @@ _cert_acme_register() {
 _cert_acme_issue() {
     local domain="$1" email="${2:-${CERT_EMAIL:-}}"
     [ -z "$domain" ] && { _error "签发证书需要域名"; return 1; }
+    # P0-5：域名先过白名单，非法域名直接拒绝，不进 acme/hook/jq。
+    _validate_domain "$domain" || { _error "域名无效: $domain"; return 1; }
 
     # --- 账号邮箱：参数 > CERT_EMAIL > 交互输入 > acme@<域名> ---
     # 为什么必须换掉 example.com：见 _cert_email_ok 上方注释（LE 400 invalidContact）。
@@ -727,7 +745,9 @@ _cert_acme_issue() {
             _info "Token: CF 后台 → 头像 → My Profile → API Tokens → Create Token → Edit zone DNS"
             _info "       形如 40 位字母数字、没有固定前缀；Account ID 为 32 位十六进制（域名 Overview 页右侧）"
             while [ -z "$CF_Token" ]; do
-                read -r -p "Cloudflare API Token: " CF_Token
+                # P0-2：Token 用 read -s 不回显，不留在终端记录里。
+                read -r -s -p "Cloudflare API Token: " CF_Token
+                echo "" >&2
                 CF_Token="$(echo "$CF_Token" | tr -d '[:space:]')"
                 if [ -z "$CF_Token" ]; then
                     _warn "API Token 不能为空，请重新输入"
@@ -857,8 +877,9 @@ _cert_acme_issue() {
         else
             _warn "覆盖 ${SINGBOX_DIR}/cert.pem 失败, 请手动复制 acme 证书"
         fi
-        # 没有自动续期调度 = 90 天后静默失效。这里保证一定有 (无 cron 时装 systemd timer)
-        _cert_ensure_renew_schedule || true
+        # 没有自动续期调度 = 90 天后静默失效。这里保证一定有 (无 cron 时装 systemd timer)。
+        # 中优先级修复：调度注册失败不再用 || true 吞掉，必须明确警告并给手动命令。
+        _cert_ensure_renew_schedule || _warn "自动续期未注册：证书 90 天后会静默失效，请运行 sb cert fix，或手动加 cron：17 3 * * * ${ACME_BIN} --cron --home ${ACME_HOME}"
         return 0
     fi
 
@@ -1005,15 +1026,16 @@ _cert_rewrite_trojan_nodes() {
     local count=0 tag
     while IFS= read -r tag; do
         [ -z "$tag" ] && continue
-        if _atomic_modify_json "$CONFIG_FILE" "
-            (.inbounds[] | select(.tag==\"$tag\") | .tls.certificate_path) = \"$cert\" |
-            (.inbounds[] | select(.tag==\"$tag\") | .tls.key_path) = \"$key\" |
-            (.inbounds[] | select(.tag==\"$tag\") | .tls.server_name) = \"$domain\"
-        " 2>/dev/null; then
-            _atomic_modify_json "$METADATA_FILE" "
-                (.protocols.\"$tag\".sni) = \"$domain\" |
-                (.protocols.\"$tag\".insecure) = \"0\"
-            " 2>/dev/null
+        # P0-5：tag/域名/路径经 --arg 传值，不再拼进 jq 程序。
+        if _atomic_write_json "$CONFIG_FILE" --arg tag "$tag" --arg cert "$cert" --arg key "$key" --arg d "$domain" '
+            (.inbounds[] | select(.tag == $tag) | .tls.certificate_path) = $cert |
+            (.inbounds[] | select(.tag == $tag) | .tls.key_path) = $key |
+            (.inbounds[] | select(.tag == $tag) | .tls.server_name) = $d
+        ' 2>/dev/null; then
+            _atomic_write_json "$METADATA_FILE" --arg tag "$tag" --arg d "$domain" '
+                (.protocols[$tag].sni) = $d |
+                (.protocols[$tag].insecure) = "0"
+            ' 2>/dev/null
             _info "已重写 Trojan 节点 ${tag} -> 真证书 (${domain}, insecure=0)"
             count=$((count+1))
         else
@@ -1040,8 +1062,10 @@ _cert_save_meta() {
     [ ! -f "$CERT_META_FILE" ] && echo '{}' > "$CERT_META_FILE"
     local cert="${CERT_ACME_DIR}/${domain}/fullchain.pem"
     local key="${CERT_ACME_DIR}/${domain}/privkey.pem"
-    _atomic_modify_json "$CERT_META_FILE" \
-        ". + {\"$domain\": {cert: \"$cert\", key: \"$key\", issued_at: \"$(date '+%Y-%m-%d %H:%M:%S')\"}}" 2>/dev/null || true
+    # P0-5：域名/路径经 --arg 传值，不再拼进 jq 程序。
+    _atomic_write_json "$CERT_META_FILE" --arg d "$domain" --arg cert "$cert" --arg key "$key" \
+        --arg issued "$(date '+%Y-%m-%d %H:%M:%S')" \
+        '. + {($d): {cert: $cert, key: $key, issued_at: $issued}}' 2>/dev/null || true
 }
 
 _cert_list() {

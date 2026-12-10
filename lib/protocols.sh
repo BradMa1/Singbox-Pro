@@ -47,7 +47,12 @@ _proto_reality_config() {
     local keypair=$("$SINGBOX_BIN" generate reality-keypair 2>/dev/null)
     local private_key=$(echo "$keypair" | grep "PrivateKey:" | awk '{print $2}')
     local public_key=$(echo "$keypair" | grep "PublicKey:" | awk '{print $2}')
-    [ -z "$private_key" ] && { private_key=$("$SINGBOX_BIN" generate rand --hex 32 2>/dev/null); public_key=""; }
+    # 中优先级修复：密钥生成失败时绝不能用 rand --hex 32 冒充 X25519 私钥，
+    # 那不是合法私钥，配置校验会失败、链接 pbk 也为空。直接报错，不生成节点。
+    if [ -z "$private_key" ] || [ -z "$public_key" ]; then
+        _error "Reality 密钥生成失败，无法创建节点（请检查 sing-box 二进制）"
+        return 1
+    fi
 
     cat << EOF
 {
@@ -181,25 +186,13 @@ PYEOF
 
 _proto_anytls_config() {
     local port="$1" password="$2"
-
-    cat << EOF
-{
-    "type": "anytls",
-    "tag": "anytls-${port}",
-    "listen": "::",
-    "listen_port": ${port},
-    "users": [
-        {
-            "password": "${password}"
-        }
-    ],
-    "tls": {
-        "enabled": true,
-        "certificate_path": "${SINGBOX_DIR}/cert.pem",
-        "key_path": "${SINGBOX_DIR}/key.pem"
-    }
-}
-EOF
+    # P0-5：不用 heredoc 插值密码，改用 jq --arg 构造，避免 " \ 换行破坏 JSON。
+    _validate_port "$port" || { _error "端口无效: $port"; return 1; }
+    jq -n --arg tag "anytls-${port}" --argjson port "$port" --arg password "$password" \
+        --arg cert "${SINGBOX_DIR}/cert.pem" --arg key "${SINGBOX_DIR}/key.pem" \
+        '{type: "anytls", tag: $tag, listen: "::", listen_port: $port,
+          users: [{password: $password}],
+          tls: {enabled: true, certificate_path: $cert, key_path: $key}}'
 }
 
 _proto_anytls_uri() {
@@ -223,43 +216,30 @@ _proto_anytls_uri() {
 
 _proto_tuic_config() {
     local port="$1" uuid="$2" password="$3"
-
-    cat << EOF
-{
-    "type": "tuic",
-    "tag": "tuic-${port}",
-    "listen": "::",
-    "listen_port": ${port},
-    "users": [
-        {
-            "uuid": "${uuid}",
-            "password": "${password}"
-        }
-    ],
-    "congestion_control": "bbr",
-    "tls": {
-        "enabled": true,
-        "alpn": ["h3"],
-        "certificate_path": "${SINGBOX_DIR}/cert.pem",
-        "key_path": "${SINGBOX_DIR}/key.pem"
-    }
-}
-EOF
+    # P0-5：改用 jq --arg 构造，见 _proto_anytls_config。
+    _validate_port "$port" || { _error "端口无效: $port"; return 1; }
+    jq -n --arg tag "tuic-${port}" --argjson port "$port" --arg uuid "$uuid" --arg password "$password" \
+        --arg cert "${SINGBOX_DIR}/cert.pem" --arg key "${SINGBOX_DIR}/key.pem" \
+        '{type: "tuic", tag: $tag, listen: "::", listen_port: $port,
+          users: [{uuid: $uuid, password: $password}],
+          congestion_control: "bbr",
+          tls: {enabled: true, alpn: ["h3"], certificate_path: $cert, key_path: $key}}'
 }
 
 _proto_tuic_uri() {
     local uuid="$1" password="$2" server_ip="$3" port="$4" name="$5"
     local ep=$(_url_encode "$name")
-    # 进阶(真实证书): host 用域名且去掉 allow_insecure; 默认(自签): IP + allow_insecure=1
-    # host 双重兜底: 变量异常时绝不允许输出空 host (否则客户端丢弃该节点)
-    local host="$server_ip" extra=""
+    # P0 回归修复：绝不能带 allow_insecure=1。allow_insecure 是 sing-box 内核
+    # TUIC 专属字段，mihomo / 小火箭的 TUIC 结构体根本没有它，带上会干扰小火箭
+    # 对 TUIC 版本的解析，导致导入后默认回退 v4 而连不通（README 已写明）。
+    # 标准 v5 格式，证书跳过交给客户端自身开关。
+    # 进阶(真实证书): host 用域名; 默认(自签): IP，同样不带任何证书跳过参数。
+    local host="$server_ip"
     if _real_cert_ready; then
         host="${SERVER_DOMAIN:-$server_ip}"
-    else
-        extra="&allow_insecure=1"
     fi
     [ -n "$host" ] || host="$server_ip"
-    echo -n "tuic://${uuid}:${password}@$(_proto_fmt_host "$host"):${port}?version=5&congestion_control=bbr&udp_relay_mode=native&alpn=h3${extra}#${ep}"
+    echo -n "tuic://${uuid}:${password}@$(_proto_fmt_host "$host"):${port}?version=5&congestion_control=bbr&udp_relay_mode=native&alpn=h3#${ep}"
 }
 
 # ============================================================
@@ -268,28 +248,14 @@ _proto_tuic_uri() {
 
 _proto_hy2_config() {
     local port="$1" password="$2"
-
-    cat << EOF
-{
-    "type": "hysteria2",
-    "tag": "hysteria2-${port}",
-    "listen": "::",
-    "listen_port": ${port},
-    "up_mbps": 1000,
-    "down_mbps": 1000,
-    "users": [
-        {
-            "password": "${password}"
-        }
-    ],
-    "tls": {
-        "enabled": true,
-        "alpn": ["h3"],
-        "certificate_path": "${SINGBOX_DIR}/cert.pem",
-        "key_path": "${SINGBOX_DIR}/key.pem"
-    }
-}
-EOF
+    # P0-5：改用 jq --arg 构造，见 _proto_anytls_config。
+    _validate_port "$port" || { _error "端口无效: $port"; return 1; }
+    jq -n --arg tag "hysteria2-${port}" --argjson port "$port" --arg password "$password" \
+        --arg cert "${SINGBOX_DIR}/cert.pem" --arg key "${SINGBOX_DIR}/key.pem" \
+        '{type: "hysteria2", tag: $tag, listen: "::", listen_port: $port,
+          up_mbps: 1000, down_mbps: 1000,
+          users: [{password: $password}],
+          tls: {enabled: true, alpn: ["h3"], certificate_path: $cert, key_path: $key}}'
 }
 
 _proto_hy2_uri() {
@@ -324,24 +290,14 @@ _proto_trojan_config() {
     local cert_path="${3:-${SINGBOX_DIR}/cert.pem}"
     local key_path="${4:-${SINGBOX_DIR}/key.pem}"
     local sni="${5:-${SERVER_DOMAIN:-www.example.com}}"
-
-    cat << EOF
-{
-    "type": "trojan",
-    "tag": "trojan-${port}",
-    "listen": "::",
-    "listen_port": ${port},
-    "users": [
-        { "password": "${password}" }
-    ],
-    "tls": {
-        "enabled": true,
-        "certificate_path": "${cert_path}",
-        "key_path": "${key_path}",
-        "server_name": "${sni}"
-    }
-}
-EOF
+    # P0-5：改用 jq --arg 构造；SNI 先过域名白名单，非法域名直接拒绝。
+    _validate_port "$port" || { _error "端口无效: $port"; return 1; }
+    _validate_domain "$sni" || { _error "SNI 域名无效: $sni"; return 1; }
+    jq -n --arg tag "trojan-${port}" --argjson port "$port" --arg password "$password" \
+        --arg cert "$cert_path" --arg key "$key_path" --arg sni "$sni" \
+        '{type: "trojan", tag: $tag, listen: "::", listen_port: $port,
+          users: [{password: $password}],
+          tls: {enabled: true, certificate_path: $cert, key_path: $key, server_name: $sni}}'
 }
 
 _proto_trojan_uri() {
@@ -371,17 +327,11 @@ _proto_trojan_uri() {
 _proto_ss2022_config() {
     local port="$1" psk="$2"
     local method="${3:-2022-blake3-aes-256-gcm}"
-
-    cat << EOF
-{
-    "type": "shadowsocks",
-    "tag": "ss2022-${port}",
-    "listen": "::",
-    "listen_port": ${port},
-    "method": "${method}",
-    "password": "${psk}"
-}
-EOF
+    # P0-5：改用 jq --arg 构造，见 _proto_anytls_config。
+    _validate_port "$port" || { _error "端口无效: $port"; return 1; }
+    jq -n --arg tag "ss2022-${port}" --argjson port "$port" --arg method "$method" --arg psk "$psk" \
+        '{type: "shadowsocks", tag: $tag, listen: "::", listen_port: $port,
+          method: $method, password: $psk}'
 }
 
 _proto_ss2022_uri() {
@@ -409,18 +359,11 @@ _proto_ss2022_uri() {
 
 _proto_socks5_config() {
     local port="$1" user="$2" pass="$3"
-
-    cat << EOF
-{
-    "type": "socks",
-    "tag": "socks5-${port}",
-    "listen": "::",
-    "listen_port": ${port},
-    "users": [
-        { "username": "${user}", "password": "${pass}" }
-    ]
-}
-EOF
+    # P0-5：改用 jq --arg 构造，见 _proto_anytls_config。
+    _validate_port "$port" || { _error "端口无效: $port"; return 1; }
+    jq -n --arg tag "socks5-${port}" --argjson port "$port" --arg user "$user" --arg pass "$pass" \
+        '{type: "socks", tag: $tag, listen: "::", listen_port: $port,
+          users: [{username: $user, password: $pass}]}'
 }
 
 _proto_socks5_uri() {
@@ -443,31 +386,16 @@ _proto_vmess_ws_config() {
     local port="$1" uuid="$2" ws_path="${3:-/ws}"
 
     [[ ! "$ws_path" == /* ]] && ws_path="/${ws_path}"
-
-    cat << EOF
-{
-    "type": "vmess",
-    "tag": "vmess-ws-${port}",
-    "listen": "::",
-    "listen_port": ${port},
-    "users": [
-        {
-            "uuid": "${uuid}",
-            "alterId": 0
-        }
-    ],
-    "tls": {
-        "certificate_path": "${SINGBOX_DIR}/cert.pem",
-        "key_path": "${SINGBOX_DIR}/key.pem"
-    },
-    "transport": {
-        "type": "ws",
-        "path": "${ws_path}",
-        "headers": {},
-        "early_data_header_name": "Sec-WebSocket-Protocol"
-    }
-}
-EOF
+    # 中优先级修复：tls 段补显式 enabled:true，与其他协议一致，不依赖默认行为；
+    # 同时改用 jq --arg 构造，避免 ws_path 插值破坏 JSON。
+    _validate_port "$port" || { _error "端口无效: $port"; return 1; }
+    jq -n --arg tag "vmess-ws-${port}" --argjson port "$port" --arg uuid "$uuid" --arg path "$ws_path" \
+        --arg cert "${SINGBOX_DIR}/cert.pem" --arg key "${SINGBOX_DIR}/key.pem" \
+        '{type: "vmess", tag: $tag, listen: "::", listen_port: $port,
+          users: [{uuid: $uuid, alterId: 0}],
+          tls: {enabled: true, certificate_path: $cert, key_path: $key},
+          transport: {type: "ws", path: $path, headers: {},
+                      early_data_header_name: "Sec-WebSocket-Protocol"}}'
 }
 
 # VLESS over WebSocket + TLS 服务端 inbound (sing-box 1.11+ 原生, 替代已移除的 VMess)
@@ -476,27 +404,14 @@ _proto_vless_ws_config() {
     local port="$1" uuid="$2" ws_path="${3:-/ws}"
 
     [[ ! "$ws_path" == /* ]] && ws_path="/${ws_path}"
-
-    cat << EOF
-{
-    "type": "vless",
-    "tag": "vless-ws-${port}",
-    "listen": "::",
-    "listen_port": ${port},
-    "users": [
-        { "uuid": "${uuid}" }
-    ],
-    "tls": {
-        "certificate_path": "${SINGBOX_DIR}/cert.pem",
-        "key_path": "${SINGBOX_DIR}/key.pem"
-    },
-    "transport": {
-        "type": "ws",
-        "path": "${ws_path}",
-        "headers": {}
-    }
-}
-EOF
+    # 中优先级修复：tls 段补显式 enabled:true；改用 jq --arg 构造。
+    _validate_port "$port" || { _error "端口无效: $port"; return 1; }
+    jq -n --arg tag "vless-ws-${port}" --argjson port "$port" --arg uuid "$uuid" --arg path "$ws_path" \
+        --arg cert "${SINGBOX_DIR}/cert.pem" --arg key "${SINGBOX_DIR}/key.pem" \
+        '{type: "vless", tag: $tag, listen: "::", listen_port: $port,
+          users: [{uuid: $uuid}],
+          tls: {enabled: true, certificate_path: $cert, key_path: $key},
+          transport: {type: "ws", path: $path, headers: {}}}'
 }
 
 _proto_vmess_ws_uri() {
@@ -610,6 +525,9 @@ _proto_generate_cert() {
         -out "${cert_dir}/cert.pem" -days 3650 -nodes \
         -subj "/CN=sing-box-pro" \
         -addext "subjectAltName=${san}" 2>/dev/null
+    # P0-2：私钥 600、证书 644，生成后立即收紧权限，不依赖默认 umask。
+    chmod 644 "${cert_dir}/cert.pem" 2>/dev/null || true
+    chmod 600 "${cert_dir}/key.pem" 2>/dev/null || true
 
     if [ -f "${cert_dir}/cert.pem" ] && [ -f "${cert_dir}/key.pem" ]; then
         _success "TLS 证书已生成（SAN: ${san}）"
@@ -692,8 +610,10 @@ _sb_print_vmess_links_after_renew() {
 #     - Xray 系 TUIC/H2/AnyTLS 的 pinned_cert_sha256 要的是「证书」哈希
 #   而 share link 的 pinned_cert_sha256 在 v2rayN 等客户端解析时语义不确定, 易连不通
 #   (实测: 填公钥哈希但客户端按证书哈希校验 → 永远对不上 → 握手失败, 且不回退 insecure)。
-#   因此 AnyTLS/TUIC/Hysteria2 的分享链接统一用 insecure=1 / allow_insecure=1 跳过验证 ——
+#   因此 AnyTLS/Hysteria2 的分享链接用 insecure=1 跳过验证 ——
 #   这是 sing-box 内核(tls.insecure 字段)的合法行为, 不受 Xray 8/1 禁令影响。
+#   例外：TUIC 绝不能带 allow_insecure=1（见 _proto_tuic_uri 的 P0 注释），
+#   小火箭/mihomo 的 TUIC 结构体没有这个字段，带上会把版本误判为 v4。
 #   主力客户端 v2rayN 选 sing_box 模式即走 sing-box 内核, 可安心使用。
 #   纯 Xray 客户端请用 VLESS-Reality(免验证) / VMess(证书哈希 pin), 不依赖 insecure。
 
@@ -798,12 +718,19 @@ _proto_validate_flow_compat() {
 
 _proto_add_inbound() {
     local inbound_json="$1"
+    # P0-5：旧写法把 inbound_json 直接拼进 jq 程序（".inbounds += [${inbound_json}]"），
+    # 内容含引号/反斜杠即破坏程序甚至注入。改用 --argjson 传值，jq 只把它当数据。
+    # 注意：_atomic_modify_json 的 filter 参数仍是 jq 程序文本，但这里传入的
+    # 是固定程序，不再含任何用户数据。
+    echo "$inbound_json" | jq empty 2>/dev/null || { _error "添加入站配置失败 (inbound 不是合法 JSON)"; return 1; }
 
     # P0 #1: 写入前先校验「协议/传输/flow 兼容性」, 杜绝 ws+flow 等矛盾配置进入生产
     # 关键: 必须校验【合并后】的配置 (旧 + 本次新 inbound), 否则只校验旧文件会漏掉
     # 新节点的矛盾配置 (例如新建 vless-ws + xtls-rprx-vision 不会被拦住)。
-    local tmp_cfg="/tmp/sb_flow_check_$$.json"
-    if ! jq ".inbounds += [${inbound_json}]" "$CONFIG_FILE" > "$tmp_cfg" 2>/dev/null; then
+    local tmp_cfg
+    # 注意：mktemp 模板的 XXXXXX 必须在末尾，不能加 .json 后缀，否则部分系统会失败。
+    tmp_cfg="$(mktemp "${TMPDIR:-/tmp}/sb_flow_check.XXXXXX" 2>/dev/null)" || return 1
+    if ! jq --argjson new "$inbound_json" '.inbounds += [$new]' "$CONFIG_FILE" > "$tmp_cfg" 2>/dev/null; then
         _error "添加入站配置失败 (JSON 合并异常)"
         rm -f "$tmp_cfg"
         return 1
@@ -814,7 +741,8 @@ _proto_add_inbound() {
     fi
     rm -f "$tmp_cfg"
 
-    if ! _atomic_modify_json "$CONFIG_FILE" ".inbounds += [${inbound_json}]"; then
+    # _atomic_write_json（core.sh）：同目录 mktemp + flock + 原子 mv，支持 --argjson 传值。
+    if ! _atomic_write_json "$CONFIG_FILE" --argjson new "$inbound_json" '.inbounds += [$new]'; then
         _error "添加入站配置失败"
         return 1
     fi
@@ -830,8 +758,9 @@ _proto_add_inbound() {
 
 _proto_remove_inbound() {
     local tag="$1"
-
-    if ! _atomic_modify_json "$CONFIG_FILE" "del(.inbounds[] | select(.tag == \"$tag\"))"; then
+    # P0-5：tag 经 --arg 传值，不再拼进 jq 程序。
+    _validate_tag "$tag" || { _error "删除入站失败: tag 无效: $tag"; return 1; }
+    if ! _atomic_write_json "$CONFIG_FILE" --arg tag "$tag" 'del(.inbounds[] | select(.tag == $tag))'; then
         _error "删除入站失败: $tag"
         return 1
     fi
@@ -933,8 +862,8 @@ _proto_list_inbounds() {
 _proto_get_inbound_detail() {
     local tag="$1"
     [ ! -f "$CONFIG_FILE" ] && return 1
-
-    jq -c ".inbounds[] | select(.tag == \"$tag\")" "$CONFIG_FILE" 2>/dev/null
+    # P0-5：tag 经 --arg 传值。
+    jq -c --arg tag "$tag" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" 2>/dev/null
 }
 
 # ============================================================

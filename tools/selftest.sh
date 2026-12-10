@@ -463,6 +463,89 @@ after=$(grep -c . "$CT/hook.log" 2>/dev/null || echo 0)
 _eq "已有 hook 时不重复注册" "$before" "$after"
 
 echo ""
+echo "── 6. P0 修复回归（校验 / 白名单 / TUIC / 原子写入）──"
+# 6.1 _validate_domain：合法域名通过，含引号/空白/连续点拒绝
+if _validate_domain "hk.brad.dpdns.org" && ! _validate_domain "a'b.example.com" && ! _validate_domain "a..b.com" && ! _validate_domain ""; then
+    _ok "_validate_domain 正常/非法域名判定"
+else
+    _no "_validate_domain 判定异常"
+fi
+
+# 6.2 _validate_port：1-65535 通过，0/65536/非数字拒绝
+if _validate_port 443 && _validate_port 65535 && ! _validate_port 0 && ! _validate_port 65536 && ! _validate_port abc; then
+    _ok "_validate_port 范围判定（1-65535）"
+else
+    _no "_validate_port 范围判定异常"
+fi
+
+# 6.3 _validate_tag：tag 只能是字母数字 . _ -，含引号/空格拒绝
+if _validate_tag "vless-reality-50001" && ! _validate_tag 'a"b' && ! _validate_tag "a b"; then
+    _ok "_validate_tag 判定"
+else
+    _no "_validate_tag 判定异常"
+fi
+
+# 6.4 _verify_sha256：正确哈希通过，错误哈希拒绝（不发明哈希，只测函数本身）
+printf 'hello' > "$TMP/sha.txt"
+_good="$(sha256sum "$TMP/sha.txt" 2>/dev/null | awk '{print $1}')"
+if _verify_sha256 "$TMP/sha.txt" "$_good" && ! _verify_sha256 "$TMP/sha.txt" "0000000000000000000000000000000000000000000000000000000000000000"; then
+    _ok "_verify_sha256 正确通过、错误拒绝"
+else
+    _no "_verify_sha256 判定异常"
+fi
+
+# 6.5 TUIC 链接绝不能带 allow_insecure=1（P0 回归：小火箭会误判成 v4）
+uri=$(_proto_tuic_uri "11111111-2222-3333-4444-555555555555" "password12345678" "82.152.161.198" "50003" "TUIC-Test" 2>/dev/null)
+case "$uri" in
+    *allow_insecure*) _no "TUIC 链接仍带 allow_insecure=1: $uri" ;;
+    *"version=5"*) _ok "TUIC 链接为标准 v5 且不带 allow_insecure" ;;
+    *) _no "TUIC 链接异常: $uri" ;;
+esac
+
+# 6.6 _proto_remove_inbound 用 --arg 传 tag：tag 含引号时不得破坏 JSON，
+# 且应被 _validate_tag 拒绝而不是拼进 jq 程序
+cat > "$CONFIG_FILE" <<'JSONEOF'
+{"inbounds": [{"type": "vless", "tag": "vless-reality-50001", "listen_port": 50001}], "outbounds": []}
+JSONEOF
+if _proto_remove_inbound 'a"b' 2>/dev/null; then
+    _no "_proto_remove_inbound 接受了非法 tag"
+else
+    _ok "_proto_remove_inbound 拒绝非法 tag"
+fi
+if _proto_remove_inbound "vless-reality-50001" 2>/dev/null && ! jq -e '.inbounds[] | select(.tag == "vless-reality-50001")' "$CONFIG_FILE" >/dev/null 2>&1; then
+    _ok "_proto_remove_inbound 用 --arg 正常删除"
+else
+    _no "_proto_remove_inbound 删除失败"
+fi
+
+# 6.7 _atomic_write_json 带 --argjson：值含引号也不破坏 JSON
+cat > "$CONFIG_FILE" <<'JSONEOF'
+{"inbounds": [], "outbounds": []}
+JSONEOF
+if _atomic_write_json "$CONFIG_FILE" --argjson new '{"type":"anytls","tag":"anytls-50002","listen_port":50002,"users":[{"password":"a\"b"}]}' '.inbounds += [$new]' 2>/dev/null \
+   && jq -e '.inbounds[0].users[0].password == "a\"b"' "$CONFIG_FILE" >/dev/null 2>&1; then
+    _ok "_atomic_write_json --argjson 含引号值不破坏 JSON"
+else
+    _no "_atomic_write_json --argjson 含引号值异常"
+fi
+
+# 6.8 私钥权限检查：600 通过，非 600 报 fail
+mkdir -p "$TMP/keyperm"
+printf 'x' > "$TMP/keyperm/key.pem"; chmod 600 "$TMP/keyperm/key.pem"
+printf 'x' > "$TMP/keyperm/cert.pem"; chmod 644 "$TMP/keyperm/cert.pem"
+if SINGBOX_DIR="$TMP/keyperm" bash -c 'set -euo pipefail; . "$1/lib/core.sh"; . "$1/lib/singbox.sh"; _sb_check_key_perms' _ "$ROOT" 2>/dev/null | grep -q "私钥权限 600"; then
+    _ok "私钥 600 时健康检查通过"
+else
+    _no "私钥 600 时健康检查未通过"
+fi
+chmod 644 "$TMP/keyperm/key.pem"
+if SINGBOX_DIR="$TMP/keyperm" bash -c 'set -euo pipefail; . "$1/lib/core.sh"; . "$1/lib/singbox.sh"; _sb_check_key_perms' _ "$ROOT" 2>/dev/null | grep -q "fail"; then
+    _ok "私钥 644 时健康检查报 fail"
+else
+    _no "私钥 644 时健康检查未报 fail"
+fi
+
+echo ""
 echo "────────────────────────────────────────────"
 if [ "$FAIL" -eq 0 ]; then
     printf '  \033[0;32m全部通过\033[0m (%d 项)\n\n' "$PASS"

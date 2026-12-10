@@ -37,19 +37,43 @@ _sb_install_core() {
 
     _info "正在下载 sing-box v${version} (${arch})..."
 
-    # GitHub 主源
-    if ! _download "${base_url}/${pkg_name}.tar.gz" "${tmp_dir}/sing-box.tar.gz"; then
-        # 镜像源回退
+    # P0-1：下载 sing-box 必须校验官方校验和文件，失败关闭。
+    # 优先用 ${pkg}.tar.gz.sha256sum，其次用 releases 的 checksums.txt；
+    # 两者都拿不到时拒绝安装，不静默装一个没验过的二进制。
+    # TODO：若上游改名/取消该校验和文件，在此更新文件名，不要直接删校验。
+    local sums_url=""
+    if _download "${base_url}/${pkg_name}.tar.gz.sha256sum" "${tmp_dir}/sums" 2>/dev/null && [ -s "${tmp_dir}/sums" ]; then
+        sums_url="${base_url}/${pkg_name}.tar.gz.sha256sum"
+    elif _download "${base_url}/checksums.txt" "${tmp_dir}/sums" 2>/dev/null && [ -s "${tmp_dir}/sums" ]; then
+        sums_url="${base_url}/checksums.txt"
+    fi
+    # 校验和文件拿不到 = 无法验证，失败关闭，不装没验过的二进制。
+    if [ -z "$sums_url" ]; then
+        _error "拿不到 sing-box 官方校验和文件（${pkg_name}.tar.gz.sha256sum / checksums.txt），拒绝安装"
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+    # 注意：压缩包落盘用 ${pkg_name}.tar.gz 这个文件名，校验和文件里登记的
+    # 就是这个名字，_verify_against_checksums_file 靠文件名匹配。
+    # GitHub 主源（_dl_verified：有校验和文件时校验通过才落盘，失败即拒绝）
+    if ! _dl_verified "${base_url}/${pkg_name}.tar.gz" "${tmp_dir}/${pkg_name}.tar.gz" "" "$sums_url"; then
+        # 镜像源回退：镜像也要走同一套校验，校验和文件仍从官方主源取
         _warn "GitHub 下载失败，尝试镜像源..."
         local mirror_url="${GH_PROXY:-https://ghproxy.net/}https://github.com/SagerNet/sing-box/releases/download/v${version}/${pkg_name}.tar.gz"
-        if ! _download "${mirror_url}" "${tmp_dir}/sing-box.tar.gz"; then
-            _error "sing-box 下载失败，请检查网络"
+        if ! _dl_verified "${mirror_url}" "${tmp_dir}/${pkg_name}.tar.gz" "" "$sums_url"; then
+            _error "sing-box 下载或校验失败，请检查网络（校验失败时绝不安装）"
             rm -rf "$tmp_dir"
             return 1
         fi
     fi
 
-    tar -xzf "${tmp_dir}/sing-box.tar.gz" -C "$tmp_dir"
+    # 高优先级：解压前拒绝绝对路径 / ../ 成员，防 Tar-Slip。
+    _check_tar_members "${tmp_dir}/${pkg_name}.tar.gz" || {
+        _error "sing-box 压缩包成员路径异常，拒绝解压"
+        rm -rf "$tmp_dir"
+        return 1
+    }
+    tar -xzf "${tmp_dir}/${pkg_name}.tar.gz" -C "$tmp_dir"
     cp -f "${tmp_dir}/${pkg_name}/sing-box" "$SINGBOX_BIN" 2>/dev/null || {
         # 旧版目录结构兼容
         cp -f "${tmp_dir}/sing-box" "$SINGBOX_BIN" 2>/dev/null || {
@@ -616,7 +640,10 @@ _sb_upgrade_legacy_config() {
             -out "$SINGBOX_DIR/cert.pem" -days 3650 -nodes \
             -subj "/CN=sing-box-pro" \
             -addext "subjectAltName=DNS:sing-box-pro,DNS:localhost,IP:127.0.0.1" 2>/dev/null
-        chmod 644 "$SINGBOX_DIR/cert.pem" "$SINGBOX_DIR/key.pem"
+        # P0-2：旧写法 chmod 644 cert.pem key.pem 把私钥设成世界可读。
+        # 证书 644、私钥 600，分开设置。
+        chmod 644 "$SINGBOX_DIR/cert.pem"
+        chmod 600 "$SINGBOX_DIR/key.pem"
         _success "证书已重新生成（含 SAN）"
         restarted=1
     fi
@@ -878,6 +905,22 @@ _streaming_dns_remove() {
     _success "流媒体 DNS 已移除"
 }
 
+# --- 升级备份轮转：只留最近 N 份 .backup.<时间戳>/ 目录 ---
+# _sb_prune_glob 只删文件，备份目录必须 rm -rf；且只删本项目目录下
+# 以 .backup. 开头的目录，不碰其他路径。
+_sb_prune_upgrade_backups() {
+    local root="${1:-.}" keep="${2:-5}" olds=""
+    olds="$( { ls -1dt "${root}"/.backup.* 2>/dev/null || true; } | tail -n +$((keep + 1)) || true)"
+    if [ -n "$olds" ]; then
+        printf '%s\n' "$olds" | while IFS= read -r d; do
+            case "$d" in
+                */.backup.*) rm -rf "$d" 2>/dev/null || true ;;
+            esac
+        done
+    fi
+    return 0
+}
+
 # ============================================================
 # 脚本升级
 # ============================================================
@@ -959,6 +1002,17 @@ _sb_upgrade_scripts() {
         files_to_upgrade+=("lib/${mod}|${repo}/lib/${mod}")
     done
 
+    # P0-4：旧写法 curl 直接覆盖运行中的代码，只看退出码，不做语法检查，
+    # 下载中断/拿到错误页都会把坏文件写上线。改成：先下载到临时目录 →
+    # bash -n 语法检查 → 通过后再原子 mv 替换；任一步失败都保留旧文件。
+    # TODO(P0-1)：升级脚本目前无官方校验和文件，_dl_verified 在此只做大小检查
+    # 并告警；后续若发布带签名的校验和清单，应在此传入校验和文件 URL。
+    local stage_dir
+    stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/sb-upgrade.XXXXXX" 2>/dev/null)" || {
+        _error "无法创建升级临时目录"
+        read -p "按回车键返回..."
+        return 1
+    }
     local success=0 fail=0
     for entry in "${files_to_upgrade[@]}"; do
         local fname="${entry%%|*}"
@@ -972,30 +1026,43 @@ _sb_upgrade_scripts() {
         fi
         target="$(readlink -f "$target")"
 
-        # 备份
+        # 备份（升级前先备份，失败可回滚）
         [ -f "$target" ] && cp "$target" "${backup_dir}/"
 
-        # 下载
-        if curl -fsSL --connect-timeout 15 --max-time 60 "$furl" -o "$target" 2>/dev/null; then
+        # 下载到临时文件（主源失败走镜像，仍落到同一临时文件）
+        local staged="${stage_dir}/${fname##*/}"
+        local dl_ok=0
+        if _dl_verified "$furl" "$staged" 2>/dev/null; then
+            dl_ok=1
+        else
+            local fmirror="${GH_PROXY:-https://ghproxy.net/}${furl}"
+            _dl_verified "$fmirror" "$staged" 2>/dev/null && dl_ok=1
+        fi
+        if [ "$dl_ok" -ne 1 ]; then
+            echo -e "  ${RED}✗${NC} ${fname}（下载失败，旧文件保留）"
+            fail=$((fail + 1))
+            continue
+        fi
+        # 语法检查：bash -n 不通过 = 下载内容损坏/被截断/是错误页，绝不覆盖。
+        if ! bash -n "$staged" 2>/dev/null; then
+            echo -e "  ${RED}✗${NC} ${fname}（语法检查失败，旧文件保留）"
+            fail=$((fail + 1))
+            continue
+        fi
+        # 原子替换：同文件系统 mv，失败则旧文件仍在原地。
+        if mv -f "$staged" "$target" 2>/dev/null; then
             [ -x "$target" ] || chmod +x "$target"
             echo -e "  ${GREEN}✓${NC} ${fname}"
             success=$((success + 1))
         else
-            # 镜像回退 (修复 v2.2.5): 原代码引用未定义变量 ${mirror} → set -u 下 unbound
-            # 直接崩溃, 且拼接逻辑错误。应直接用 GH_PROXY 前缀拼接完整 URL。
-            local fmirror="${GH_PROXY:-https://ghproxy.net/}${furl}"
-            if curl -fsSL --connect-timeout 15 --max-time 60 "$fmirror" -o "$target" 2>/dev/null; then
-                [ -x "$target" ] || chmod +x "$target"
-                echo -e "  ${GREEN}✓${NC} ${fname} (镜像)"
-                success=$((success + 1))
-            else
-                # 恢复备份
-                [ -f "${backup_dir}/${fname##*/}" ] && cp "${backup_dir}/${fname##*/}" "$target"
-                echo -e "  ${RED}✗${NC} ${fname}"
-                fail=$((fail + 1))
-            fi
+            echo -e "  ${RED}✗${NC} ${fname}（替换失败，旧文件保留）"
+            fail=$((fail + 1))
         fi
     done
+    rm -rf "$stage_dir" 2>/dev/null || true
+    # 升级备份轮转：只留最近 5 份 .backup.<时间戳>/，避免无限堆积。
+    # 注意：_sb_prune_glob 用 rm -f，只能删文件，备份是目录，必须用 rm -rf。
+    _sb_prune_upgrade_backups "$(dirname "$lib_dir")" 5 2>/dev/null || true
 
     echo ""
     if [ "$fail" -eq 0 ]; then
@@ -1008,6 +1075,24 @@ _sb_upgrade_scripts() {
         _warn "${success} 成功，${fail} 失败"
         _info "备份文件: ${backup_dir}"
         read -p "按回车键返回..."
+    fi
+}
+
+# --- 私钥权限检查（P0-2）：key.pem 必须是 600，cert.pem 644 ---
+# 输出 "<ok|warn|fail>\t<文案>"，供 _sb_health_check 渲染；无私钥文件时返回 ok（未启用 TLS）。
+_sb_check_key_perms() {
+    local key="${SINGBOX_DIR}/key.pem" cert="${SINGBOX_DIR}/cert.pem" perm=""
+    [ -f "$key" ] || { printf 'ok\t私钥文件不存在（未启用 TLS 证书）\n'; return 0; }
+    perm="$(stat -c %a "$key" 2>/dev/null || stat -f %Lp "$key" 2>/dev/null || echo "?")"
+    if [ "$perm" = "600" ]; then
+        printf 'ok\t私钥权限 600（%s）\n' "$key"
+    else
+        printf 'fail\t私钥权限为 %s，应为 600（%s）—— 任何本地用户都可读私钥\n' "$perm" "$key"
+    fi
+    if [ -f "$cert" ]; then
+        perm="$(stat -c %a "$cert" 2>/dev/null || stat -f %Lp "$cert" 2>/dev/null || echo "?")"
+        [ "$perm" = "644" ] && printf 'ok\t证书权限 644（%s）\n' "$cert" \
+            || printf 'warn\t证书权限为 %s（建议 644，%s）\n' "$perm" "$cert"
     fi
 }
 
@@ -1083,7 +1168,10 @@ _sb_health_check() {
             _include_status "入站节点 (0 个，无节点在监听)" "warn"
         else
             echo "  共 ${inbound_count} 个节点:"
-            jq -c '.inbounds[]' "$CONFIG_FILE" 2>/dev/null | while IFS= read -r node; do
+            # 高优先级修复：旧写法用管道进 while，while 在子 shell 里跑，
+            # _include_status 改的 exit_code 出不了子 shell，端口全挂仍可能返回 0。
+            # 改用进程替换 < <(...)，循环在本 shell 执行，失败计入退出码。
+            while IFS= read -r node; do
                 local ntype=$(echo "$node" | jq -r '.type')
                 local nport=$(echo "$node" | jq -r '.listen_port')
                 # 修复 (v2.2.5): _verify_port_listen 第二参必须传 tcp/udp 字面量,
@@ -1092,11 +1180,11 @@ _sb_health_check() {
                 local lproto="tcp"
                 case "$ntype" in tuic|hysteria2) lproto="udp" ;; esac
                 if _verify_port_listen "$nport" "$lproto"; then
-                    echo -e "    ${GREEN}✓${NC} ${ntype}:${nport} (监听正常)"
+                    _include_status "${ntype}:${nport} (监听正常)" "ok"
                 else
-                    echo -e "    ${RED}✗${NC} ${ntype}:${nport} (端口未监听)"
+                    _include_status "${ntype}:${nport} (端口未监听)" "fail"
                 fi
-            done 2>/dev/null || true
+            done < <(jq -c '.inbounds[]' "$CONFIG_FILE" 2>/dev/null) || true
         fi
     fi
     echo ""
@@ -1108,6 +1196,15 @@ _sb_health_check() {
     else
         _include_status "协议/传输/flow 兼容性 (存在矛盾配置, 见上方明细)" "fail"
     fi
+    echo ""
+
+    # 3.6 私钥权限 (P0-2)
+    echo -e "${BLUE}── 私钥权限 ──${NC}"
+    local _kst="" _kmsg=""
+    while IFS=$'\t' read -r _kst _kmsg; do
+        [ -z "$_kst" ] && continue
+        _include_status "$_kmsg" "$_kst"
+    done < <(_sb_check_key_perms 2>/dev/null)
     echo ""
 
     # 4. DNS 解析

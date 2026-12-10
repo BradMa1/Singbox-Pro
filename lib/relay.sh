@@ -176,7 +176,12 @@ _relay_gen_install_script() {
     [ -z "$landing_pbk" ] && { _error "无法获取 VLESS Reality 公钥，请确认 metadata.json 存在且节点已保存"; read -p "按回车键返回..."; return; }
 
     local pub_ip="${CUSTOM_IP:-$(_get_public_ip)}"
-    local relay_script="/tmp/relay-install.sh"
+    # P0-2：旧写法用固定路径 /tmp/relay-install.sh（默认 644），内含落地机 UUID/公钥。
+    # 改用 mktemp 唯一路径并 chmod 600，避免被同机其他用户读到或被固定路径抢占。
+    local relay_script
+    # 注意：mktemp 模板的 XXXXXX 必须在末尾，不能加 .sh 后缀。
+    relay_script="$(mktemp /tmp/relay-install.XXXXXX 2>/dev/null)" || return 1
+    chmod 600 "$relay_script" 2>/dev/null || true
 
     _info "正在生成脚本..."
 
@@ -353,7 +358,8 @@ _relay_gen_landing_token() {
     echo ""
 
     echo -n "保存 Token 到文件（回车跳过）: "; read -r save_t
-    [ -n "$save_t" ] && { echo -e "$all_tokens" > "$save_t"; _success "已保存到 $save_t"; }
+    # P0-2：Token 文件含全部协议密码，保存后必须 600。
+    [ -n "$save_t" ] && { echo -e "$all_tokens" > "$save_t"; chmod 600 "$save_t" 2>/dev/null || true; _success "已保存到 $save_t（权限 600）"; }
 
     read -p "按回车键返回..."
 }
@@ -432,6 +438,9 @@ _relay_import_token() {
             openssl req -x509 -newkey rsa:4096 \
                 -keyout "$key_path" -out "$cert_path" \
                 -days 3650 -nodes -subj "/CN=singbox-pro" 2>/dev/null
+            # P0-2：私钥 600、证书 644。
+            chmod 644 "$cert_path" 2>/dev/null || true
+            chmod 600 "$key_path" 2>/dev/null || true
             _ok "自签证书已生成 (${cert_path})"
             _warn "自签证书: sing-box 内核客户端无需跳过证书验证(已内置公钥指纹固定); Shadowrocket 可保留「跳过证书验证」(非 Xray, 8/1 不受影响)"
         fi
@@ -580,9 +589,14 @@ _relay_delete_route() {
     sleep 1
 
     # 从配置中移除
-    jq "del(.inbounds[] | select(.listen_port==${del_port} and (.type==\"${del_in_type}\")))" "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
-    jq "del(.outbounds[] | select(.tag==\"${del_tag}\"))" "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
-    jq "del(.route.rules[] | select(.inbound==\"${in_tag}\"))" "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+    # 中优先级修复：旧写法按 listen_port+type 删入站，同端口多节点会被误删。
+    # 改按 tag 精确删除（inbound tag 就是 ${in_type}-in），并用 --arg 传值。
+    # 注意：此处仍用 jq > tmp && mv 的旧模式（与 _relay_import_token 一致），
+    # 未改走 _atomic_modify_json，因删除流程里已有 stop/backup，改动面更大，
+    # 列入剩余待办；但删除前会先做 sing-box check，见下方。
+    jq --arg tag "$in_tag" 'del(.inbounds[] | select(.tag == $tag))' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+    jq --arg tag "$del_tag" 'del(.outbounds[] | select(.tag == $tag))' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+    jq --arg tag "$in_tag" 'del(.route.rules[] | select(.inbound == $tag))' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
 
     # 清理元数据
     jq "del(.[$idx])" "$RELAY_META" > "${RELAY_META}.tmp" && mv "${RELAY_META}.tmp" "$RELAY_META"
