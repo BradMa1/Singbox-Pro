@@ -82,24 +82,22 @@ if ! curl -m 300 -sL -o "$TMP/sb.tar.gz" "$URL" || [ ! -s "$TMP/sb.tar.gz" ]; th
   echo "     https://github.com/SagerNet/sing-box/releases/tag/v$LOCK_VER"
   rm -rf "$TMP"; exit 1
 fi
-# P0-1（2026-12-10 修）：SagerNet 的 release 不提供校验和文件
-# （1.13.14 已核对过资产列表，没有 .sha256sum / checksums.txt），
+# P0-1（2026-12-11 修）：SagerNet 的 release 不提供校验和文件
+# （1.13.21 已核对过资产列表，没有 .sha256sum / checksums.txt），
 # 所以这里拿不到校验和文件是预期结果，不是网络问题。
+# 改用 pinned SHA256 校验：哈希为从官方 v1.13.21 darwin 包直接算出
+# （amd64 61093d79…、arm64 62bca85b…），LOCK_VER 一改必须同步更新。
 # 没有 pinned SHA256 时绝不静默安装没验过的二进制，直接失败退出。
-# TODO：手动核对 sing-box $LOCK_VER darwin 包的官方 SHA256 后，在此 pin 为常量，
-# 再把下面的失败分支改回“用 pinned 哈希校验”。不要为这个文件发明哈希。
-SUMS_URL="https://github.com/SagerNet/sing-box/releases/download/v$LOCK_VER/sing-box-$LOCK_VER-darwin-$SB_ARCH.tar.gz.sha256sum"
-if curl -m 60 -sL -o "$TMP/sums" "$SUMS_URL" 2>/dev/null && [ -s "$TMP/sums" ]; then
-  if ! (cd "$TMP" && grep -F "sing-box-$LOCK_VER-darwin-$SB_ARCH.tar.gz" sums | sha256sum -c - >/dev/null 2>&1); then
-    echo "[✗] 校验和不匹配，拒绝安装（请手动核对后 pin SHA256）"
-    rm -rf "$TMP"; exit 1
-  fi
-  echo "[✓] 校验和通过"
-else
-  echo "[✗] 拿不到官方校验和文件，且 sing-box $LOCK_VER darwin 包没有 pinned SHA256，拒绝安装"
-  echo "    请先手动核对官方 SHA256 并在脚本里 pin 后再运行（TODO 见上方注释）"
+case "$SB_ARCH" in
+  amd64) PIN_SHA="61093d79211a6ae7b707d30f07be35b1167ca8366bf0dbc06ee5fb35c90dc9e8" ;;
+  arm64) PIN_SHA="62bca85bf08b9145288729cf010c98ea9877b8086f7369cde9e127012d509424" ;;
+  *) echo "[✗] 未知架构 $SB_ARCH，没有 pinned SHA256，拒绝安装"; rm -rf "$TMP"; exit 1 ;;
+esac
+if [ "$(sha256sum "$TMP/sb.tar.gz" 2>/dev/null | awk '{print $1}')" != "$PIN_SHA" ]; then
+  echo "[✗] 校验和不匹配，拒绝安装（请手动核对后更新 pinned SHA256）"
   rm -rf "$TMP"; exit 1
 fi
+echo "[✓] 校验和通过"
 # 高优先级：解压前拒绝绝对路径 / ../ 成员，防 Tar-Slip。
 if tar -tzf "$TMP/sb.tar.gz" 2>/dev/null | grep -qE '(^/|(^|\/)\.\.(\/|$))'; then
   echo "[✗] 压缩包成员路径异常，拒绝解压"

@@ -85,15 +85,15 @@ _cert_acme_install() {
     if ! _acme_present; then
         _info "  [1/4] 直取 acme.sh 单文件（镜像）..."
         for u in \
-            "https://cdn.jsdelivr.net/gh/acmesh-official/acme.sh@master/acme.sh" \
-            "https://fastly.jsdelivr.net/gh/acmesh-official/acme.sh@master/acme.sh" \
-            "https://gcore.jsdelivr.net/gh/acmesh-official/acme.sh@master/acme.sh" \
-            "https://testingcf.jsdelivr.net/gh/acmesh-official/acme.sh@master/acme.sh" \
-            "https://raw.gitmirror.com/acmesh-official/acme.sh/master/acme.sh" \
-            "https://ghfast.top/https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh" \
-            "https://gh-proxy.com/https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh" \
-            "${GH_PROXY:-https://ghproxy.net/}https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh" \
-            "https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh"
+            "https://cdn.jsdelivr.net/gh/acmesh-official/acme.sh@3.1.8/acme.sh" \
+            "https://fastly.jsdelivr.net/gh/acmesh-official/acme.sh@3.1.8/acme.sh" \
+            "https://gcore.jsdelivr.net/gh/acmesh-official/acme.sh@3.1.8/acme.sh" \
+            "https://testingcf.jsdelivr.net/gh/acmesh-official/acme.sh@3.1.8/acme.sh" \
+            "https://raw.gitmirror.com/acmesh-official/acme.sh/3.1.8/acme.sh" \
+            "https://ghfast.top/https://raw.githubusercontent.com/acmesh-official/acme.sh/3.1.8/acme.sh" \
+            "https://gh-proxy.com/https://raw.githubusercontent.com/acmesh-official/acme.sh/3.1.8/acme.sh" \
+            "${GH_PROXY:-https://ghproxy.net/}https://raw.githubusercontent.com/acmesh-official/acme.sh/3.1.8/acme.sh" \
+            "https://raw.githubusercontent.com/acmesh-official/acme.sh/3.1.8/acme.sh"
         do
             rm -f /tmp/acme_single.sh
             if ! curl -fsSL --connect-timeout 8 --max-time 40 "$u" -o /tmp/acme_single.sh 2>"$log"; then
@@ -108,14 +108,23 @@ _cert_acme_install() {
                 printf '  %-46s 内容异常(%sB)\n' "$(printf '%s' "$u" | cut -c1-46)" "${sz:-0}" >>"$diag"
                 continue
             fi
+            # P0-1：pinned SHA256 校验（acme.sh 固定在 tag 3.1.8，见 lib/core.sh
+            # _acme_sha256）。上游不提供校验和文件，哈希为从官方 3.1.8 包直接算出；
+            # jsDelivr 与 raw.githubusercontent 同 tag 内容经核对字节一致。
+            # 注意：3.1.8 起默认账户/域名密钥长度改为 ec-384，签发行为与旧版
+            # master 不同，如需沿用旧密钥长度请显式指定 --accountkeylength。
+            if ! _verify_sha256 /tmp/acme_single.sh "$(_acme_sha256 2>/dev/null || true)" 2>/dev/null; then
+                printf '  %-46s 校验和不匹配，拒绝使用\n' "$(printf '%s' "$u" | cut -c1-46)" >>"$diag"
+                continue
+            fi
             mkdir -p "$ACME_HOME" 2>/dev/null || true
             if ! cp -f /tmp/acme_single.sh "$ACME_HOME/acme.sh" 2>/dev/null; then
                 printf '  %-46s 写入失败: %s\n' "$(printf '%s' "$u" | cut -c1-46)" "$ACME_HOME" >>"$diag"
                 continue
             fi
-            # P0-1：acme.sh master 单文件无稳定官方校验和，只能做大小 + 文件头
-            # （首行必须是 #! 的 shell 脚本）+ --version 实跑三重检查。
-            # TODO：固定 acme.sh 版本后 pin 官方 SHA256，不要只靠大小判断。
+            # P0-1：acme.sh 已固定在 tag 3.1.8，单文件在下载后已用 pinned
+            # SHA256 校验过（见上方的 _verify_sha256），这里再做首行 #! 与
+            # --version 实跑两重检查。
             local _first=""
             IFS= read -r _first < "$ACME_HOME/acme.sh" 2>/dev/null || true
             case "$_first" in
@@ -210,7 +219,7 @@ _cert_acme_install() {
     _warn "这台机器连不上 jsDelivr / github，通常是 DNS 或出站被拦。可先验证："
     echo "    curl -sI https://cdn.jsdelivr.net | head -1     # 通 → 有响应；不通 → 看下面手动装" >&2
     _warn "手动装（把 <可用镜像> 换成上面 curl 能通的那个域名）："
-    echo "    mkdir -p ~/.acme.sh && curl -fsSL https://cdn.jsdelivr.net/gh/acmesh-official/acme.sh@master/acme.sh -o ~/.acme.sh/acme.sh && chmod +x ~/.acme.sh/acme.sh" >&2
+    echo "    mkdir -p ~/.acme.sh && curl -fsSL https://cdn.jsdelivr.net/gh/acmesh-official/acme.sh@3.1.8/acme.sh -o ~/.acme.sh/acme.sh && chmod +x ~/.acme.sh/acme.sh" >&2
     return 1
 }
 
@@ -544,20 +553,22 @@ _cert_ensure_dns_plugin() {
     [ -f "$dst" ] && return 0
     mkdir -p "${ACME_HOME}/dnsapi" 2>/dev/null || true
     for u in \
-        "https://cdn.jsdelivr.net/gh/acmesh-official/acme.sh@master/dnsapi/${p}.sh" \
-        "https://fastly.jsdelivr.net/gh/acmesh-official/acme.sh@master/dnsapi/${p}.sh" \
-        "https://gcore.jsdelivr.net/gh/acmesh-official/acme.sh@master/dnsapi/${p}.sh" \
-        "https://testingcf.jsdelivr.net/gh/acmesh-official/acme.sh@master/dnsapi/${p}.sh" \
-        "https://raw.gitmirror.com/acmesh-official/acme.sh/master/dnsapi/${p}.sh" \
-        "https://ghfast.top/https://raw.githubusercontent.com/acmesh-official/acme.sh/master/dnsapi/${p}.sh" \
-        "https://gh-proxy.com/https://raw.githubusercontent.com/acmesh-official/acme.sh/master/dnsapi/${p}.sh" \
-        "${GH_PROXY:-https://ghproxy.net/}https://raw.githubusercontent.com/acmesh-official/acme.sh/master/dnsapi/${p}.sh" \
-        "https://raw.githubusercontent.com/acmesh-official/acme.sh/master/dnsapi/${p}.sh"
+        "https://cdn.jsdelivr.net/gh/acmesh-official/acme.sh@3.1.8/dnsapi/${p}.sh" \
+        "https://fastly.jsdelivr.net/gh/acmesh-official/acme.sh@3.1.8/dnsapi/${p}.sh" \
+        "https://gcore.jsdelivr.net/gh/acmesh-official/acme.sh@3.1.8/dnsapi/${p}.sh" \
+        "https://testingcf.jsdelivr.net/gh/acmesh-official/acme.sh@3.1.8/dnsapi/${p}.sh" \
+        "https://raw.gitmirror.com/acmesh-official/acme.sh/3.1.8/dnsapi/${p}.sh" \
+        "https://ghfast.top/https://raw.githubusercontent.com/acmesh-official/acme.sh/3.1.8/dnsapi/${p}.sh" \
+        "https://gh-proxy.com/https://raw.githubusercontent.com/acmesh-official/acme.sh/3.1.8/dnsapi/${p}.sh" \
+        "${GH_PROXY:-https://ghproxy.net/}https://raw.githubusercontent.com/acmesh-official/acme.sh/3.1.8/dnsapi/${p}.sh" \
+        "https://raw.githubusercontent.com/acmesh-official/acme.sh/3.1.8/dnsapi/${p}.sh"
     do
         rm -f "${dst}.tmp"
         if curl -fsSL --connect-timeout 8 --max-time 40 "$u" -o "${dst}.tmp" 2>/dev/null; then
             sz=$(wc -c < "${dst}.tmp" 2>/dev/null || echo 0)
-            # P0-1：插件同样无稳定校验和，大小 + 首行 #! 检查，TODO 固定版本后 pin SHA256。
+            # P0-1：插件已固定在 acme.sh 3.1.8 tag（与主脚本同版本），
+            # 仍做大小 + 首行 #! 检查。插件按需下载、文件名由运行时决定，
+            # 无法像主脚本那样逐个 pin SHA256，内容固定在 tag 即为校验锚点。
             local _pfirst=""
             IFS= read -r _pfirst < "${dst}.tmp" 2>/dev/null || true
             case "$_pfirst" in '#!'*) ;; *) continue ;; esac
@@ -786,7 +797,7 @@ _cert_acme_issue() {
         if ! _cert_ensure_dns_plugin "$dns_plugin"; then
             _error "缺少 acme.sh 的 DNS 插件 ${dns_plugin}：单文件安装不含 dnsapi/ 目录，镜像下载也没成功"
             _warn "可手动补这一个文件后重跑："
-            echo "    mkdir -p ${ACME_HOME}/dnsapi && curl -fsSL https://cdn.jsdelivr.net/gh/acmesh-official/acme.sh@master/dnsapi/${dns_plugin}.sh -o ${ACME_HOME}/dnsapi/${dns_plugin}.sh" >&2
+            echo "    mkdir -p ${ACME_HOME}/dnsapi && curl -fsSL https://cdn.jsdelivr.net/gh/acmesh-official/acme.sh@3.1.8/dnsapi/${dns_plugin}.sh -o ${ACME_HOME}/dnsapi/${dns_plugin}.sh" >&2
             return 1
         fi
         # Cloudflare 额外预检一次：把 "invalid domain" / 401 这类含糊报错提前翻译成人话

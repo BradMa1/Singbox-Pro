@@ -639,9 +639,13 @@ fi
 # _dl_verified <url> <目标> [期望 sha256] [校验和文件 url]：先下载到同目录临时文件，
 #   有期望哈希或校验和文件时必须校验通过才落盘；两者都没有时只做大小/可执行检查，
 #   并明确告警（见 TODO），绝不静默跳过校验这一步。
-# TODO(P0-1)：以下下载的上游目前没有稳定的官方校验和文件，待固定版本后在此 pin SHA256：
-#   cloudflared latest 二进制、warp-plus v1.2.6 zip、acme.sh master 单文件、dnsapi 插件、
-#   jq 1.7.1（可尝试 ${jq_url}.sha256）、openssl-crossbuild 3.5.0 .deb。
+# 已 pin 的下载（2026-12-11 核对，见各 _*_sha256 函数注释）：
+#   jq 1.7.1：官方 sha256sum.txt 交叉验证通过；
+#   cloudflared 2026.12.0：release 正文的官方 SHA256 清单交叉验证通过
+#     （Cloudflare 不提供 .sha256 文件，release 正文清单即权威来源）；
+#   warp-plus v1.2.6、openssl-crossbuild 3.5.0 .deb、acme.sh 3.1.8：
+#     上游不提供校验和文件，哈希为从官方 release 包直接算出（与 sing-box
+#     1.13.14 的 pin 方式相同），属 trust-on-first-download。
 #   sing-box 不走这条路：SagerNet 1.13.14 不提供校验和文件，改用下面的
 #   _sb_core_sha256() pinned SHA256（见 _sb_install_core / install.sh _step_singbox）。
 if ! declare -f _verify_sha256 >/dev/null 2>&1; then
@@ -697,6 +701,64 @@ if ! declare -f _sb_core_sha256 >/dev/null 2>&1; then
             # 把整个面板带走，显式的空值检查才走得到。
             *) ;;
         esac
+        return 0
+    }
+fi
+
+# --- 其余下载的 pinned SHA256（2026-12-11 核对） ---
+# 约定与 _sb_core_sha256 相同：已知返回哈希，未知返回空（调用方失败关闭）。
+# jq 1.7.1：哈希与官方 sha256sum.txt 逐项比对一致（jq-linux-amd64 与
+#   jq-linux64 是同一文件，哈希相同；install.sh 的 ${jq_url}.sha256 并不
+#   存在，jq 官方只提供整包的 sha256sum.txt，所以这里直接 pin 常量）。
+# cloudflared 2026.12.0：哈希与 release 正文的官方 SHA256 清单逐项比对
+#   一致；版本必须固定（CLOUDFLARED_VERSION），不能再用 latest，否则哈希
+#   会随新版失效。Cloudflare 发布新版后，需同步更新版本与下面两行。
+# warp-plus v1.2.6 / openssl-crossbuild 3.5.0 / acme.sh 3.1.8：上游不提供
+#   校验和文件，哈希为从官方 release 包直接下载算出，未经官方清单交叉验证；
+#   版本一改必须同步更新。acme.sh 固定在 tag 3.1.8，不再跟 master。
+if ! declare -f _jq_sha256 >/dev/null 2>&1; then
+    _jq_sha256() {
+        case "${1:-}" in
+            amd64) printf '%s' "5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5" ;;
+            arm64) printf '%s' "4dd2d8a0661df0b22f1bb9a1f9830f06b6f3b8f7d91211a1ef5d7c4f06a8b4a5" ;;
+            *) ;;
+        esac
+        return 0
+    }
+fi
+if ! declare -f _cloudflared_sha256 >/dev/null 2>&1; then
+    _cloudflared_sha256() {
+        case "${1:-}" in
+            amd64) printf '%s' "55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef" ;;
+            arm64) printf '%s' "113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373" ;;
+            *) ;;
+        esac
+        return 0
+    }
+fi
+if ! declare -f _warp_plus_sha256 >/dev/null 2>&1; then
+    _warp_plus_sha256() {
+        case "${1:-}" in
+            amd64) printf '%s' "380d2c8655b33db818adf407c706d52d14c2ab1764e702e91f356a7d7d9c3c98" ;;
+            arm64) printf '%s' "c0b430c117eaa33513fa012aca983303ee88a4bda0f935dc62ff016109e492f3" ;;
+            *) ;;
+        esac
+        return 0
+    }
+fi
+if ! declare -f _openssl_deb_sha256 >/dev/null 2>&1; then
+    _openssl_deb_sha256() {
+        case "${1:-}" in
+            amd64) printf '%s' "2e86f83c3b7024950b2c1a492871219265ac25338503a8eb5d3fc9fc3f78c042" ;;
+            arm64) printf '%s' "f61d803abb5210e1487dee3efb0cde598eae6d3155c809a21c81c40d0f4fb5f7" ;;
+            *) ;;
+        esac
+        return 0
+    }
+fi
+if ! declare -f _acme_sha256 >/dev/null 2>&1; then
+    _acme_sha256() {
+        printf '%s' "b605e8d65db2002d4c54d1f065d67c3317b7758cf1fe2ebb61bbefc5635d2c7b"
         return 0
     }
 fi

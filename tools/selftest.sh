@@ -530,16 +530,21 @@ else
 fi
 
 # 6.8 私钥权限检查：600 通过，非 600 报 fail
+# 注意：selftest 全局开了 pipefail，`... | grep -q` 会在 grep 提前退出后
+# 让写端收到 SIGPIPE（141），pipefail 会把整条管道判为失败——即使 grep
+# 已经匹配到了。所以这里先把输出存进变量，再用 bash 模式匹配判定。
 mkdir -p "$TMP/keyperm"
 printf 'x' > "$TMP/keyperm/key.pem"; chmod 600 "$TMP/keyperm/key.pem"
 printf 'x' > "$TMP/keyperm/cert.pem"; chmod 644 "$TMP/keyperm/cert.pem"
-if SINGBOX_DIR="$TMP/keyperm" bash -c 'set -euo pipefail; . "$1/lib/core.sh"; . "$1/lib/singbox.sh"; _sb_check_key_perms' _ "$ROOT" 2>/dev/null | grep -q "私钥权限 600"; then
+_keyperm_out=$(SINGBOX_DIR="$TMP/keyperm" bash -c 'set -euo pipefail; . "$1/lib/core.sh"; . "$1/lib/singbox.sh"; _sb_check_key_perms' _ "$ROOT" 2>/dev/null)
+if [[ "$_keyperm_out" == *"私钥权限 600"* ]]; then
     _ok "私钥 600 时健康检查通过"
 else
     _no "私钥 600 时健康检查未通过"
 fi
 chmod 644 "$TMP/keyperm/key.pem"
-if SINGBOX_DIR="$TMP/keyperm" bash -c 'set -euo pipefail; . "$1/lib/core.sh"; . "$1/lib/singbox.sh"; _sb_check_key_perms' _ "$ROOT" 2>/dev/null | grep -q "fail"; then
+_keyperm_out=$(SINGBOX_DIR="$TMP/keyperm" bash -c 'set -euo pipefail; . "$1/lib/core.sh"; . "$1/lib/singbox.sh"; _sb_check_key_perms' _ "$ROOT" 2>/dev/null)
+if [[ "$_keyperm_out" == *"fail"* ]]; then
     _ok "私钥 644 时健康检查报 fail"
 else
     _no "私钥 644 时健康检查未报 fail"
@@ -558,6 +563,26 @@ if [ "$(_sb_core_sha256 "sing-box-1.13.14-linux-amd64.tar.gz")" = "f48703461a154
     _ok "_sb_core_sha256 已知包返回 pinned 哈希、未知包返回空"
 else
     _no "_sb_core_sha256 哈希表异常"
+fi
+
+# 6.10 其余下载的 pinned SHA256（2026-12-11 核对）：
+# jq 1.7.1 与官方 sha256sum.txt 一致；cloudflared 2026.12.0 与 release
+# 正文官方清单一致；warp-plus / openssl / acme.sh 为从官方包直接算出。
+# 版本一改必须同步更新 lib/core.sh 里的哈希表与本用例。
+if [ "$(_jq_sha256 amd64)" = "5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5" ] && \
+   [ "$(_jq_sha256 arm64)" = "4dd2d8a0661df0b22f1bb9a1f9830f06b6f3b8f7d91211a1ef5d7c4f06a8b4a5" ] && \
+   [ "$(_cloudflared_sha256 amd64)" = "55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef" ] && \
+   [ "$(_cloudflared_sha256 arm64)" = "113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373" ] && \
+   [ "$(_warp_plus_sha256 amd64)" = "380d2c8655b33db818adf407c706d52d14c2ab1764e702e91f356a7d7d9c3c98" ] && \
+   [ "$(_warp_plus_sha256 arm64)" = "c0b430c117eaa33513fa012aca983303ee88a4bda0f935dc62ff016109e492f3" ] && \
+   [ "$(_openssl_deb_sha256 amd64)" = "2e86f83c3b7024950b2c1a492871219265ac25338503a8eb5d3fc9fc3f78c042" ] && \
+   [ "$(_openssl_deb_sha256 arm64)" = "f61d803abb5210e1487dee3efb0cde598eae6d3155c809a21c81c40d0f4fb5f7" ] && \
+   [ "$(_acme_sha256)" = "b605e8d65db2002d4c54d1f065d67c3317b7758cf1fe2ebb61bbefc5635d2c7b" ] && \
+   [ -z "$(_jq_sha256 armv7)" ] && [ -z "$(_cloudflared_sha256 armv7)" ] && \
+   [ -z "$(_warp_plus_sha256 armv7)" ] && [ -z "$(_openssl_deb_sha256 armv7)" ]; then
+    _ok "其余下载 pinned SHA256 已知架构返回哈希、未知架构返回空"
+else
+    _no "其余下载 pinned SHA256 哈希表异常"
 fi
 
 echo ""

@@ -40,11 +40,17 @@ _warp_install() {
     local zip_name="warp-plus_linux-${arch}.zip"
     local tmp_zip="${WARP_DIR}/${zip_name}"
 
-    # P0-1：下载走 _dl_verified（warp-plus 目前无稳定官方校验和文件，
-    # 只能做大小检查并告警）。解压前先做 Zip-Slip 检查，拒绝 ../ 成员。
-    # TODO：固定版本后 pin warp-plus 官方 SHA256（releases 页校验和文件）。
-    if ! _dl_verified "${base_url}/${zip_name}" "$tmp_zip" 2>/dev/null && \
-       ! _dl_verified "${GH_PROXY:-https://ghproxy.net/}${base_url}/${zip_name}" "$tmp_zip" 2>/dev/null; then
+    # P0-1：pinned SHA256 校验（_warp_plus_sha256，见 lib/core.sh）。
+    # 上游不提供校验和文件，哈希为从官方 v1.2.6 release 包直接算出。
+    # 查不到哈希时拒绝安装，不退回大小检查。解压前先做 Zip-Slip 检查，拒绝 ../ 成员。
+    local warp_sha=""
+    warp_sha="$(_warp_plus_sha256 "$arch" 2>/dev/null || true)"
+    if [ -z "$warp_sha" ]; then
+        _error "没有 warp-plus v${WARP_VERSION} linux-${arch} 的 pinned SHA256，拒绝安装"
+        return 1
+    fi
+    if ! _dl_verified "${base_url}/${zip_name}" "$tmp_zip" "$warp_sha" 2>/dev/null && \
+       ! _dl_verified "${GH_PROXY:-https://ghproxy.net/}${base_url}/${zip_name}" "$tmp_zip" "$warp_sha" 2>/dev/null; then
         _error "warp-plus 下载失败"
         rm -f "$tmp_zip"
         return 1

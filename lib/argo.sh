@@ -15,6 +15,10 @@ if ! declare -f _info >/dev/null 2>&1; then
 fi
 
 CLOUDFLARED_BIN="${CLOUDFLARED_BIN:-/usr/local/bin/cloudflared}"
+# 固定版本 + pinned SHA256（2026-12-11 核对，哈希与 release 正文官方清单一致）。
+# Cloudflare 不提供 .sha256 文件，release 正文的 SHA256 清单即权威来源。
+# 新版发布后需同步更新版本号与 lib/core.sh 的 _cloudflared_sha256()。
+CLOUDFLARED_VERSION="${CLOUDFLARED_VERSION:-2026.12.0}"
 ARGO_METADATA_FILE="${ARGO_METADATA_FILE:-${SINGBOX_DIR}/argo_metadata.json}"
 
 # --- 安装 cloudflared ---
@@ -34,13 +38,19 @@ _argo_install() {
 
     _info "正在安装 cloudflared..."
     local arch=$(_get_arch)
-    local cf_url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch}"
+    local cf_url="https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${arch}"
 
-    # P0-1：走 _dl_verified（cloudflared latest 没有固定版本，官方也无稳定校验和文件，
-    # 目前只能做大小/可执行检查并告警）。下载后用 --version 实跑验证，跑不起来即拒绝。
-    # TODO：固定 cloudflared 版本后，在此 pin 官方 SHA256（releases 页的 .sha256 文件）。
-    if _dl_verified "$cf_url" "$CLOUDFLARED_BIN" 2>/dev/null || \
-       _dl_verified "${GH_PROXY:-https://ghproxy.net/}${cf_url}" "$CLOUDFLARED_BIN" 2>/dev/null; then
+    # P0-1：pinned SHA256 校验（_cloudflared_sha256，见 lib/core.sh）。
+    # 查不到哈希时 _dl_verified 会因 expected 为空走大小检查分支并告警，
+    # 但这里显式失败关闭：cloudflared 是固定版本的，必须有哈希才装。
+    local cf_sha=""
+    cf_sha="$(_cloudflared_sha256 "$arch" 2>/dev/null || true)"
+    if [ -z "$cf_sha" ]; then
+        _error "没有 cloudflared ${CLOUDFLARED_VERSION} linux-${arch} 的 pinned SHA256，拒绝安装"
+        return 1
+    fi
+    if _dl_verified "$cf_url" "$CLOUDFLARED_BIN" "$cf_sha" 2>/dev/null || \
+       _dl_verified "${GH_PROXY:-https://ghproxy.net/}${cf_url}" "$CLOUDFLARED_BIN" "$cf_sha" 2>/dev/null; then
         chmod +x "$CLOUDFLARED_BIN"
         if "$CLOUDFLARED_BIN" --version >/dev/null 2>&1; then
             _success "cloudflared 安装完成"

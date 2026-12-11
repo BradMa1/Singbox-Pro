@@ -194,13 +194,18 @@ _ensure_jq() {
     local arch
     arch=$(_get_arch)
     local jq_url="https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-${arch}"
-    # P0-1：先尝试用官方 .sha256 文件校验（jq 1.7.1 发布页提供同名 .sha256 文件）；
-    # 拿不到校验和文件时退回 _dl_verified 的大小检查分支（会明确告警），
-    # 绝不走无校验的 _dl_with_fallback。
-    # TODO：手动核对 jq 1.7.1 官方 SHA256 后，在此 pin 为常量 JQ_SHA256_1_7_1，
-    # 改为 _dl_verified "$jq_url" "/usr/local/bin/jq" "$JQ_SHA256_1_7_1"。
-    if _dl_verified "$jq_url" "/usr/local/bin/jq" "" "${jq_url}.sha256" 2>/dev/null || \
-       _dl_verified "$jq_url" "/usr/local/bin/jq" 2>/dev/null; then
+    # P0-1：pinned SHA256 校验。哈希与 jq 1.7.1 官方 sha256sum.txt 逐项比对
+    # 一致（jq-linux-amd64 与 jq-linux64 是同一文件）。注意官方不提供
+    # ${jq_url}.sha256 这种单文件校验和，只有整包的 sha256sum.txt，
+    # 所以直接 pin 常量，不再尝试下载单文件校验和。
+    # 查不到哈希时拒绝安装，不退回大小检查。
+    local jq_sha=""
+    case "$arch" in
+        amd64) jq_sha="5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5" ;;
+        arm64) jq_sha="4dd2d8a0661df0b22f1bb9a1f9830f06b6f3b8f7d91211a1ef5d7c4f06a8b4a5" ;;
+        *) _error "jq 1.7.1 没有 linux-${arch} 的 pinned SHA256，拒绝安装"; return 1 ;;
+    esac
+    if _dl_verified "$jq_url" "/usr/local/bin/jq" "$jq_sha" 2>/dev/null; then
         chmod +x /usr/local/bin/jq
         # 确保 /usr/local/bin 在 PATH（root 通常已在）
         export PATH="/usr/local/bin:${PATH}"
@@ -225,10 +230,17 @@ _ensure_openssl() {
     local ossl_url="https://github.com/userdocs/openssl-crossbuild/releases/download/${ver}/ubuntu-noble-openssl-${deb_arch}.deb"
     local tmp
     tmp=$(mktemp -d)
-    # P0-1：.deb 走 _dl_verified（上游无稳定校验和文件时只做大小检查并告警）。
-    # TODO：固定 openssl-crossbuild 3.5.0 后，在此 pin 官方 SHA256。
-    if ! _dl_verified "$ossl_url" "${tmp}/openssl.deb" 2>/dev/null && \
-       ! _dl_verified "${GH_MIRROR:-https://ghproxy.net/}${ossl_url}" "${tmp}/openssl.deb" 2>/dev/null; then
+    # P0-1：pinned SHA256 校验（见 lib/core.sh _openssl_deb_sha256）。
+    # 上游不提供校验和文件，哈希为从官方 3.5.0 .deb 直接算出。
+    # 查不到哈希时拒绝安装，不退回大小检查。
+    local ossl_sha=""
+    case "$deb_arch" in
+        amd64) ossl_sha="2e86f83c3b7024950b2c1a492871219265ac25338503a8eb5d3fc9fc3f78c042" ;;
+        arm64) ossl_sha="f61d803abb5210e1487dee3efb0cde598eae6d3155c809a21c81c40d0f4fb5f7" ;;
+        *) _warn "openssl-crossbuild 3.5.0 没有 ${deb_arch} 的 pinned SHA256，拒绝安装"; rm -rf "$tmp"; return 1 ;;
+    esac
+    if ! _dl_verified "$ossl_url" "${tmp}/openssl.deb" "$ossl_sha" 2>/dev/null && \
+       ! _dl_verified "${GH_MIRROR:-https://ghproxy.net/}${ossl_url}" "${tmp}/openssl.deb" "$ossl_sha" 2>/dev/null; then
         rm -rf "$tmp"
         return 1
     fi
